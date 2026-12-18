@@ -1,0 +1,39 @@
+[package]
+name = "astro-a50-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Astro A50 Updater — atualização e recuperação do Astro A50 Gen 4 e Gen 3, Europa não testado em hardware (Tauri 2)"
+
+# Estrutura padrão do Tauri 2 (doc oficial, "Calling Rust from the
+# Frontend"): comandos em src/lib.rs, binário fino em src/main.rs.
+# Nome interno da lib mantido de propósito: src/main.rs chama
+# astro_a50_updater_lib::run().
+[lib]
+name = "astro_a50_updater_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# Tauri 2.x conforme a documentação oficial https://v2.tauri.app/pt-br/
+tauri = { version = "2", features = [] }
+# Atualização automática do app (endpoint público do GitHub Releases,
+# sem token; assinatura conferida pela pubkey do tauri.conf.json) e
+# abertura do repositório no navegador.
+tauri-plugin-updater = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+a50-protocol = { path = "../crates/a50-protocol" }
+sha2 = "0.10"
+
+# Transporte HID só no Windows: fora dele o backend compila com um stub
+# que retorna erro claro ("somente Windows"), e o cargo test do crate de
+# protocolo roda em qualquer SO.
+[target.'cfg(windows)'.dependencies]
+hidapi = "2"
+# Busca do firmware atual no feed oficial: TLS nativo do Windows
+# (SChannel), sem compilar OpenSSL/aws-lc na máquina do usuário.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }

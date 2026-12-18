@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Astro A50 Updater — atualização e recuperação de firmware do Astro A50 Gen 4 e Gen 3, alternativa ao ASTRO Command Center." />
+    <meta name="theme-color" content="#101214" />
+    <title>Astro A50 Updater</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101214'/%3E%3Cpath d='M7 22 L13 10 L16 17 L19 10 L25 22' stroke='%23f0a13c' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#conteudo">Pular para o conteúdo</a>
+    <div class="app" id="app">
+      <aside class="sidebar" aria-label="Astro A50 Updater — barra lateral">
+        <div class="brand">
+          <span class="brand__mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="26" height="26"><path d="M5 23 L12 9 L16 18 L20 9 L27 23" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="brand__text">
+            <h1 class="brand__name">Astro A50 Updater</h1>
+            <span class="brand__sub">Gen 4</span>
+          </span>
+          <button id="btn-collapse" type="button" class="collapse-btn" aria-label="Recolher menu lateral" aria-expanded="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5 L8 12 L15 19" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+
+        <nav class="nav" aria-label="Seções do programa">
+          <button type="button" class="nav__item is-active" data-section="estado" aria-current="page">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 12h4l2-6 4 12 2-6h4" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="nav__label">Estado do aparelho</span>
+          </button>
+          <button type="button" class="nav__item" data-section="atualizacao">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="nav__label">Atualização</span>
+          </button>
+          <button type="button" class="nav__item" data-section="recuperacao">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="nav__label">Recuperação</span>
+          </button>
+          <button type="button" class="nav__item" data-section="registro">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 3h9l4 4v14H6zM9 9h6M9 13h6M9 17h4" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="nav__label">Registro</span>
+            <span id="nav-writing" class="nav__badge" hidden>gravando</span>
+          </button>
+        </nav>
+
+        <div class="sidebar__foot">
+          <p class="side-status"><span id="side-dot" class="dot" aria-hidden="true"></span><span id="side-status-text" class="nav__label">Lendo o aparelho…</span></p>
+          <p class="side-versions nav__label">
+            <span class="side-version">base <b id="side-base" class="mono">—</b></span>
+            <span class="side-version">headset <b id="side-headset" class="mono">—</b></span>
+          </p>
+          <button type="button" id="nav-sobre" class="nav__item nav__item--foot" data-section="sobre">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 11v6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="7.5" r="1.3" fill="currentColor"/></svg>
+            <span class="nav__label">Sobre</span><span id="nav-version" class="nav__version nav__label mono" aria-label="Versão do Astro A50 Updater">…</span><span id="nav-update-dot" class="nav__update-dot" aria-hidden="true" hidden></span>
+          </button>
+        </div>
+      </aside>
+
+      <main class="content" id="conteudo" tabindex="-1">
+        <p id="preview-banner" class="banner banner--warn" hidden>
+          <strong>Modo preview:</strong> o backend do Tauri não respondeu (provavelmente a página
+          está aberta no navegador). Dá para ver a interface, mas ler o aparelho e gravar
+          só funcionam no aplicativo compilado.
+        </p>
+
+        <!-- Estado -->
+        <section class="panel" data-panel="estado" aria-labelledby="state-title">
+          <header class="panel__head panel__head--row">
+            <div>
+              <h2 id="state-title">Estado do aparelho</h2>
+              <p>Veja o que está conectado e se está tudo certo.</p>
+            </div>
+            <button id="btn-read" type="button" class="btn btn--ghost">Atualizar</button>
+          </header>
+          <p id="europa-banner" class="banner banner--warn" role="status" hidden>
+            <strong>Astro A50 Gen 3 (Europa) detectado — suporte não testado.</strong>
+            A gravação neste modelo foi habilitada, mas nunca foi exercitada num
+            Gen 3 real. Ela usa o protocolo compartilhado com o Gen 4. Gravar é
+            por sua conta e risco; o programa vai pedir uma confirmação extra antes.
+          </p>
+          <div class="device-hero card">
+            <div class="device-hero__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="30" height="30"><path d="M4 14v-2a8 8 0 0 1 16 0v2" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/><path d="M4 14h3v6H5a1 1 0 0 1-1-1v-5zm16 0h-3v6h2a1 1 0 0 0 1-1v-5z" stroke="currentColor" stroke-width="2" fill="none" stroke-linejoin="round"/><path d="M17 20h-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </div>
+            <div class="device-hero__main">
+              <p id="state-model" class="device-hero__model">Procurando seu Astro A50</p>
+              <p id="state-health" class="device-hero__health" aria-live="polite">Estamos verificando a base e o headset.</p>
+              <p id="state-next" class="device-hero__next">Isso leva só alguns instantes.</p>
+            </div>
+            <p id="state-status" class="connection-pill" aria-live="polite"><span class="connection-pill__dot" aria-hidden="true"></span><span id="state-status-text">Verificando</span></p>
+          </div>
+
+          <div class="device-grid">
+            <article class="device-card card" aria-labelledby="base-card-title">
+              <div class="device-card__head">
+                <div>
+                  <h3 id="base-card-title">Base</h3>
+                  <p>A estação onde o headset encaixa e carrega.</p>
+                </div>
+                <span id="state-base-health" class="health-chip">Verificando</span>
+              </div>
+              <p class="version-label">Versão instalada</p>
+              <p id="state-base" class="device-version mono">—</p>
+              <p class="version-help">O número depois do ponto é a versão do rádio, a parte sem fio.</p>
+            </article>
+
+            <article class="device-card card" aria-labelledby="headset-card-title">
+              <div class="device-card__head">
+                <div>
+                  <h3 id="headset-card-title">Headset</h3>
+                  <p>O fone que você usa para ouvir e falar.</p>
+                </div>
+                <span id="state-headset-health" class="health-chip">Verificando</span>
+              </div>
+              <p class="version-label">Versão instalada</p>
+              <p id="state-headset" class="device-version mono">—</p>
+              <p class="version-help">O número depois do ponto é a versão do rádio, a parte sem fio.</p>
+            </article>
+          </div>
+
+          <div class="device-details">
+            <article class="detail-card card">
+              <div class="detail-card__head">
+                <div>
+                  <h3>Bateria do headset</h3>
+                  <p id="state-battery-help">Verificando a carga.</p>
+                </div>
+                <p id="state-battery" class="battery-value mono">—</p>
+              </div>
+              <div class="battery-track" aria-hidden="true"><span id="state-battery-fill"></span></div>
+            </article>
+            <article class="detail-card card">
+              <h3>Conexão com o computador</h3>
+              <p id="state-connection-help">Verificando a conexão USB.</p>
+              <p class="technical-detail">Detalhe técnico: <span id="state-interface" class="mono">—</span></p>
+            </article>
+          </div>
+          <p id="state-hint" class="hint" hidden></p>
+        </section>
+
+        <!-- Atualização -->
+        <section class="panel" data-panel="atualizacao" aria-labelledby="update-title" hidden>
+          <header class="panel__head">
+            <h2 id="update-title">Atualização</h2>
+            <p>Veja se o aparelho já está atualizado e, se não estiver, grave só o que difere.</p>
+          </header>
+
+          <div class="card" aria-labelledby="package-title">
+            <div class="card__head">
+              <h3 id="package-title"><span class="step">1</span> Pacote de firmware</h3>
+              <label class="btn btn--ghost btn--small" for="afw-input">Atualizar firmware manualmente</label>
+              <input id="afw-input" class="visually-hidden-file" type="file" accept=".afw" aria-label="Atualizar firmware manualmente: escolher arquivo .afw" />
+            </div>
+            <p id="package-situation" class="package-situation" role="status" aria-live="polite"></p>
+            <div id="package-list" class="package-list" role="radiogroup" aria-label="Pacote de firmware"></div>
+            <p id="online-status" class="hint">Buscando o firmware atual no servidor da Astro…</p>
+            <p id="afw-error" class="error" role="alert" hidden></p>
+          </div>
+
+          <p id="recovery-indication" class="banner banner--warn recovery-indication" role="status" hidden>
+            <span id="recovery-indication-text"><strong>Rádio em 0.</strong> A recuperação grava só o rádio afetado.</span>
+            <button id="btn-goto-recovery" type="button" class="btn btn--accent-outline btn--small">Ir para Recuperação</button>
+          </p>
+
+          <div class="card" id="components-card" aria-labelledby="components-title">
+            <div class="card__head">
+              <h3 id="components-title"><span class="step">2</span> Componentes a gravar</h3>
+            </div>
+            <div id="component-list" class="component-list"></div>
+          </div>
+
+          <div class="card" id="write-card" aria-labelledby="write-title" hidden>
+            <div class="card__head"><h3 id="write-title"><span class="step">3</span> Gravar</h3></div>
+            <p id="write-summary" class="hint">Nada selecionado para gravar.</p>
+            <div class="write-actions">
+              <button id="btn-write" type="button" class="btn btn--primary" disabled>Gravar</button>
+            </div>
+            <p class="hint">Ao confirmar, a tela vai para o Registro e a navegação trava até terminar.</p>
+          </div>
+        </section>
+
+        <!-- Recuperação -->
+        <section class="panel" data-panel="recuperacao" aria-labelledby="recovery-title" hidden>
+          <header class="panel__head">
+            <h2 id="recovery-title">Recuperação</h2>
+            <p>Para o defeito em que um rádio lê 0 e a atualização oficial trava em 75%.</p>
+          </header>
+          <div class="card">
+            <h3>O que será corrigido</h3>
+            <p id="recovery-what" class="note note--flush">Ela grava <strong>só o rádio em 0</strong>, com o
+              firmware oficial do modelo. Os demais componentes não são tocados.</p>
+          </div>
+          <div class="card">
+            <h3>Como fazer</h3>
+            <ol class="steps-list steps-list--numbered">
+              <li>Headset encaixado na base, ligado e com carga; chave da base em PC.</li>
+              <li id="recovery-step2">Toque no botão abaixo para gravar só o rádio em 0.</li>
+              <li>Confirme digitando GRAVAR. A tela vai para o Registro; não mexa em nada até concluir.</li>
+            </ol>
+            <p id="recovery-status" class="hint" role="status" aria-live="polite"></p>
+            <div class="write-actions">
+              <button id="btn-recovery-write" type="button" class="btn btn--primary" hidden>Gravar rádio do headset</button>
+            </div>
+            <blockquote class="quote-note">
+              <p><strong>Se o headset não responder</strong>, faça o <strong>hard reset</strong>:
+              tire o headset da base e segure <strong>Game + Dolby por 30 segundos</strong>.
+              Depois encaixe de novo, leia o estado e, se o rádio continuar em 0,
+              repita a recuperação.</p>
+            </blockquote>
+          </div>
+        </section>
+
+        <!-- Sobre -->
+        <section class="panel" data-panel="sobre" aria-labelledby="about-title" hidden>
+          <header class="panel__head">
+            <h2 id="about-title">Sobre</h2>
+            <p>Astro A50 Updater <span id="about-version" class="mono">…</span> — atualização e recuperação de firmware, sem o ASTRO Command Center.</p>
+          </header>
+          <div class="about-stack">
+            <div class="card">
+              <h3>Modelos suportados</h3>
+              <ul class="about-list">
+                <li><strong>A50 Gen 4 (Mimas)</strong></li>
+                <li><strong>A50 Gen 3 (Europa)</strong></li>
+                <li>Gen 5 e A50 X atualizam pelo Logitech G HUB e não são reconhecidos aqui.</li>
+              </ul>
+            </div>
+            <div class="card">
+              <h3>Fontes e segurança</h3>
+              <ul class="about-list">
+                <li>O firmware atual vem do servidor oficial da Astro
+                  (<span class="mono">update.astrogaming.com</span>), baixado e conferido
+                  antes de ser oferecido; o pacote 2019 de recuperação do Gen 4 é embutido.</li>
+                <li>Nada grava sem você digitar <strong class="mono">GRAVAR</strong>; pacote de
+                  outro modelo nunca é oferecido nem gravado.</li>
+                <li>Toda gravação gera registro em arquivo, com progresso por componente.</li>
+                <li>Ferramenta independente, sem afiliação com a Logitech/ASTRO.</li>
+              </ul>
+            </div>
+            <div class="card app-update" aria-labelledby="app-update-title">
+              <div class="app-update__head">
+                <h3 id="app-update-title">Aplicativo</h3>
+                <button id="btn-repo" type="button" class="btn btn--ghost btn--small app-repo" aria-label="Abrir o repositório no GitHub: github.com/wyrdwrks/astro-a50-updater">
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M9 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-3" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  <span class="mono">github.com/wyrdwrks/astro-a50-updater</span>
+                </button>
+              </div>
+              <p id="app-update-status" class="app-update__status" role="status" aria-live="polite" aria-atomic="true">Verifique se há uma versão mais nova do Astro A50 Updater.</p>
+              <p id="app-update-notes" class="app-update__notes" hidden></p>
+              <div id="app-update-progress" class="app-update__progress" hidden>
+                <div class="progress-bar" role="progressbar" id="app-update-bar" aria-label="Progresso da atualização do aplicativo" aria-valuemin="0" aria-valuemax="100">
+                  <div id="app-update-fill" class="progress-bar__fill"></div>
+                </div>
+                <span id="app-update-progress-text" class="mono"></span>
+              </div>
+              <div class="app-update__actions">
+                <button id="btn-check-app-update" type="button" class="btn btn--ghost">Verificar atualização do aplicativo</button>
+                <button id="btn-install-app-update" type="button" class="btn btn--primary" hidden>Baixar e instalar</button>
+                <span id="app-repo-hint" class="hint app-repo__hint" role="status" hidden></span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Registro -->
+        <section class="panel" data-panel="registro" aria-labelledby="log-title" hidden>
+          <header class="panel__head">
+            <h2 id="log-title">Registro</h2>
+            <p>Progresso e registro da gravação, ao vivo. O arquivo completo fica na pasta de logs do programa.</p>
+          </header>
+          <div class="card">
+            <p id="log-empty" class="hint">Nenhuma gravação nesta sessão ainda. O progresso aparece aqui quando você gravar.</p>
+            <div id="progress-area" hidden>
+              <div id="progress-list" class="progress-list"></div>
+              <div class="write-actions">
+                <button id="btn-stop" type="button" class="btn btn--danger" hidden>Parar com segurança</button>
+              </div>
+              <div class="log-head">
+                <h3>Registro da gravação</h3>
+                <button id="btn-copy-log" type="button" class="btn btn--ghost btn--small">Copiar registro</button>
+              </div>
+              <pre id="log" class="log" aria-live="off" tabindex="0"></pre>
+            </div>
+            <div id="result" class="result" role="status" hidden></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Modal Europa (não testado em hardware real) -->
+    <div id="europa-modal-backdrop" class="modal-backdrop" hidden>
+      <div class="modal" role="alertdialog" aria-modal="true"
+           aria-labelledby="europa-modal-title" aria-describedby="europa-modal-body">
+        <h2 id="europa-modal-title">Gen 3 (Europa): suporte não testado</h2>
+        <div id="europa-modal-body">
+          <p>
+            O suporte ao <strong>Astro A50 Gen 3 (Europa)</strong> deste programa
+            <strong>não foi testado em hardware real</strong>. Ele usa o protocolo
+            compartilhado com o Gen 4, que é o modelo validado.
+          </p>
+          <p>
+            Gravar firmware no Gen 3 é <strong>por sua conta e risco</strong>: se o
+            comportamento do aparelho diferir do esperado, um componente pode ficar
+            incompleto e o headset ou a base podem parar de responder.
+          </p>
+          <p><strong>Quer continuar mesmo assim?</strong></p>
+        </div>
+        <div class="modal__actions">
+          <button id="btn-europa-cancel" type="button" class="btn btn--ghost">Cancelar</button>
+          <button id="btn-europa-continue" type="button" class="btn btn--primary">Continuar mesmo assim</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confirmação GRAVAR -->
+    <div id="modal-backdrop" class="modal-backdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <h2 id="modal-title">Confirmar gravação</h2>
+        <div id="modal-body"></div>
+        <p class="modal__warn">
+          Gravar firmware sempre tem risco: se algo interromper o processo (cabo, energia,
+          fechar o programa), o componente pode ficar incompleto e precisar de recuperação.
+          Não desconecte nada até terminar.
+        </p>
+        <label class="modal__confirm" for="confirm-input">
+          Para confirmar, digite <strong class="mono">GRAVAR</strong>:
+        </label>
+        <input id="confirm-input" class="mono" type="text" autocomplete="off"
+               autocapitalize="characters" spellcheck="false" placeholder="GRAVAR" />
+        <div class="modal__actions">
+          <button id="btn-cancel" type="button" class="btn btn--ghost">Cancelar</button>
+          <button id="btn-confirm" type="button" class="btn btn--primary" disabled>Gravar agora</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

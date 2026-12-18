@@ -1,0 +1,16 @@
+# Workspace Cargo do launcher. Convive com o package.json do frontend
+# (Vite + @tauri-apps/cli) na mesma raiz: o Tauri CLI encontra o app em
+# src-tauri/ e o crate de protocolo fica isolado e testável sem SO.
+[workspace]
+resolver = "2"
+members = ["crates/a50-protocol", "src-tauri"]
+
+[workspace.package]
+edition = "2021"
+# Versão dos crates é interna e não é a do aplicativo: a fonte única da
+# versão do app é o campo version do src-tauri/tauri.conf.json (é o que
+# o Tauri, o updater e o workflow de release leem). Não sincronizar aqui.
+version = "0.0.0"
+# Apache-2.0 + Commons Clause — texto completo no LICENSE da raiz;
+# o campo SPDX não expressa a Commons Clause. Não é MIT nem Apache puro.
+license = "Apache-2.0"

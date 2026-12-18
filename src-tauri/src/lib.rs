@@ -1,0 +1,675 @@
+//! Backend Tauri 2 do Astro A50 Updater.
+//!
+//! Contrato IPC (serde camelCase): `read_state`, `list_packages`,
+//! `parse_afw` (guarda os bins p/ escrita), `start_write` (thread; emite
+//! `write-progress`/`write-log`/`write-finished`), `fetch_latest_firmware`
+//! (feed oficial do modelo, id "online"), `request_stop` (parada segura),
+//! `check_app_update`/`install_app_update` (atualização do próprio app;
+//! emite `app-update-progress`) e `open_repository` (ver `updater.rs`).
+//! Component ids: "tx_mcu", "tx_radio", "rx_mcu", "rx_radio".
+//! Package ids: "online", "2019", "custom".
+
+mod logging;
+mod packages;
+mod transport;
+mod updater;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use a50_protocol::{
+    read_versions, session::read_allowlist, session::write_allowlist, write_components, Component,
+    FirmwarePackage as ProtocolPackage, Model, Session, Targets, WriteConfig, WriteEvent,
+};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use logging::FileLogger;
+use transport::HidTransport;
+
+// ------------------------------------------------------------ DTOs IPC ---
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceState {
+    pub connected: bool,
+    /// "mimas" | "europa" | null (não detectado).
+    pub model: Option<String>,
+    pub model_label: Option<String>,
+    /// Gravação habilitada (Europa exige confirmação extra na UI).
+    pub write_allowed: bool,
+    pub base_main: Option<u32>,
+    pub base_radio: Option<u32>,
+    pub headset_main: Option<u32>,
+    pub headset_radio: Option<u32>,
+    pub battery: Option<u32>,
+    pub interface_info: Option<String>,
+    pub error: Option<String>,
+}
+
+impl DeviceState {
+    fn disconnected(error: String) -> Self {
+        DeviceState {
+            connected: false,
+            model: None,
+            model_label: None,
+            write_allowed: false,
+            base_main: None,
+            base_radio: None,
+            headset_main: None,
+            headset_radio: None,
+            battery: None,
+            interface_info: None,
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetsDto {
+    pub tx_mcu: u32,
+    pub tx_radio: u32,
+    pub rx_mcu: u32,
+    pub rx_radio: u32,
+}
+
+impl From<Targets> for TargetsDto {
+    fn from(t: Targets) -> Self {
+        TargetsDto {
+            tx_mcu: t.tx_mcu,
+            tx_radio: t.tx_radio,
+            rx_mcu: t.rx_mcu,
+            rx_radio: t.rx_radio,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirmwarePackageDto {
+    pub id: String,
+    pub label: String,
+    /// "mimas" | "europa" — pacote nunca é oferecido ao outro modelo.
+    pub model: String,
+    pub targets: TargetsDto,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteRequest {
+    pub package_id: String,
+    pub components: Vec<String>,
+    /// Confirmação extra do Europa (não testado), além de digitar GRAVAR.
+    #[serde(default)]
+    pub europa_acknowledged: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteProgress {
+    component: String,
+    stage: String,
+    percent: u8,
+    chunk: usize,
+    chunks: usize,
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteLog {
+    line: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WriteFinished {
+    success: bool,
+    message: String,
+    state: Option<DeviceState>,
+}
+
+// --------------------------------------------------------------- estado ---
+
+pub struct AppState {
+    custom_package: Mutex<Option<(String, ProtocolPackage)>>,
+    online_package: Mutex<Option<(String, ProtocolPackage)>>,
+    writing: AtomicBool,
+    stop: Arc<AtomicBool>,
+    pub(crate) logger: Arc<FileLogger>,
+}
+
+// ------------------------------------------------------------- comandos ---
+
+fn read_state_blocking(logger: &FileLogger) -> DeviceState {
+    let transport = match HidTransport::open() {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = format!("{e}");
+            logger.log(&format!("read_state: {msg}"));
+            return DeviceState::disconnected(msg);
+        }
+    };
+    let model = transport.model();
+    let interface_info = a50_protocol::Transport::interface_info(&transport);
+    let mut session = Session::new(transport, read_allowlist());
+    let versions = read_versions(&mut session, Duration::from_secs(3), &mut |line| {
+        logger.log(&line);
+    });
+    logger.log(&format!("read_state: {}", versions.summary()));
+    if versions.any_ok {
+        DeviceState {
+            connected: true,
+            model: Some(model.id().to_string()),
+            model_label: Some(model.label().to_string()),
+            write_allowed: model.write_allowed(),
+            base_main: versions.base_main,
+            base_radio: versions.base_radio,
+            headset_main: versions.headset_main,
+            headset_radio: versions.headset_radio,
+            battery: versions.battery,
+            interface_info,
+            error: None,
+        }
+    } else {
+        DeviceState {
+            connected: false,
+            model: None,
+            model_label: None,
+            write_allowed: false,
+            base_main: None,
+            base_radio: None,
+            headset_main: None,
+            headset_radio: None,
+            battery: None,
+            interface_info,
+            error: Some(
+                "interface HID aberta, mas o aparelho não respondeu às leituras \
+                 (base ligada? headset encaixado?)"
+                    .into(),
+            ),
+        }
+    }
+}
+
+#[tauri::command]
+async fn read_state(app: AppHandle) -> DeviceState {
+    let logger = app.state::<AppState>().logger.clone();
+    tauri::async_runtime::spawn_blocking(move || read_state_blocking(&logger))
+        .await
+        .unwrap_or_else(|e| DeviceState::disconnected(format!("read_state falhou: {e}")))
+}
+
+#[tauri::command]
+fn list_packages() -> Vec<FirmwarePackageDto> {
+    packages::EMBEDDED
+        .iter()
+        .map(|p| FirmwarePackageDto {
+            id: p.id.to_string(),
+            label: p.label.to_string(),
+            model: Model::Mimas.id().to_string(),
+            targets: p.targets.into(),
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn parse_afw(
+    state: State<'_, AppState>,
+    bytes: Vec<u8>,
+    filename: String,
+) -> Result<FirmwarePackageDto, String> {
+    let logger = state.logger.clone();
+    let filename_for_parse = filename.clone();
+    let parsed = tauri::async_runtime::spawn_blocking(move || {
+        a50_protocol::parse_afw(&bytes, Some(&filename_for_parse))
+    })
+    .await
+    .map_err(|e| format!("parse_afw falhou: {e}"))?
+    .map_err(|e| {
+        logger.log(&format!("parse_afw({filename}): {e}"));
+        e.to_string()
+    })?;
+
+    let dto = FirmwarePackageDto {
+        id: "custom".to_string(),
+        label: format!("Personalizado ({filename})"),
+        model: parsed.model.id().to_string(),
+        targets: parsed.targets.into(),
+    };
+    logger.log(&format!(
+        "parse_afw({filename}): ok — alvos tx_mcu={} tx_radio={} rx_mcu={} rx_radio={}",
+        parsed.targets.tx_mcu,
+        parsed.targets.tx_radio,
+        parsed.targets.rx_mcu,
+        parsed.targets.rx_radio
+    ));
+    if let Some(notes) = &parsed.notes {
+        let first = notes.lines().next().unwrap_or("");
+        logger.log(&format!("afw_notes.txt: {first}"));
+    }
+    *state
+        .custom_package
+        .lock()
+        .map_err(|_| "estado interno envenenado".to_string())? = Some((filename, parsed));
+    Ok(dto)
+}
+
+fn feed_url(model: Model) -> String {
+    format!(
+        "https://update.astrogaming.com/devices/{}",
+        model.feed_name()
+    )
+}
+
+#[cfg(not(windows))]
+fn http_get_bytes(_url: &str, _max_bytes: u64) -> Result<Vec<u8>, String> {
+    Err("busca do firmware atual disponível só no Windows".into())
+}
+
+#[cfg(windows)]
+fn http_get_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    // Só native-tls (SChannel) compilado: sem selecionar o provider
+    // (padrão do ureq é Rustls), a 1ª chamada HTTPS entra em panic.
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .build(),
+        )
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let mut resp = agent
+        .get(url)
+        .header("User-Agent", "astro-a50-updater")
+        .call()
+        .map_err(|e| format!("sem conexão com update.astrogaming.com: {e}"))?;
+    resp.body_mut()
+        .with_config()
+        .limit(max_bytes)
+        .read_to_vec()
+        .map_err(|e| format!("falha lendo resposta de {url}: {e}"))
+}
+
+#[tauri::command]
+async fn fetch_latest_firmware(
+    state: State<'_, AppState>,
+    model: String,
+) -> Result<FirmwarePackageDto, String> {
+    let model = match model.as_str() {
+        "mimas" => Model::Mimas,
+        "europa" => Model::Europa,
+        other => return Err(format!("modelo desconhecido: {other}")),
+    };
+    let logger = state.logger.clone();
+    let (filename, parsed) = tauri::async_runtime::spawn_blocking(move || {
+        let xml_bytes = http_get_bytes(&feed_url(model), 64 * 1024)?;
+        let xml = String::from_utf8_lossy(&xml_bytes);
+        let latest = a50_protocol::parse_update_xml(&xml)?;
+        logger.log(&format!(
+            "feed oficial: {} (tm-{} tr-{} rm-{} rr-{})",
+            latest.filename,
+            latest.targets.tx_mcu,
+            latest.targets.tx_radio,
+            latest.targets.rx_mcu,
+            latest.targets.rx_radio
+        ));
+        let afw_bytes = http_get_bytes(&latest.url, 4 * 1024 * 1024)?;
+        let parsed = a50_protocol::parse_afw(&afw_bytes, Some(&latest.filename))
+            .map_err(|e| format!("o .afw baixado não validou: {e}"))?;
+        if parsed.targets != latest.targets {
+            return Err("versões do .afw baixado divergem do nome no feed".into());
+        }
+        if latest.model != model || parsed.model != model {
+            return Err(format!(
+                "o feed retornou um pacote que não é {}; abortando",
+                model.codename()
+            ));
+        }
+        parsed
+            .bins
+            .validate_sizes_for(model)
+            .map_err(|e| e.to_string())?;
+        logger.log(&format!(
+            "firmware atual baixado e validado: {} ({} bytes)",
+            latest.filename,
+            afw_bytes.len()
+        ));
+        Ok::<_, String>((latest.filename, parsed))
+    })
+    .await
+    .map_err(|e| format!("fetch_latest_firmware falhou: {e}"))??;
+
+    let dto = FirmwarePackageDto {
+        id: "online".to_string(),
+        label: "Atual (online)".to_string(),
+        model: parsed.model.id().to_string(),
+        targets: parsed.targets.into(),
+    };
+    *state
+        .online_package
+        .lock()
+        .map_err(|_| "estado interno envenenado".to_string())? = Some((filename, parsed));
+    Ok(dto)
+}
+
+#[tauri::command]
+fn request_stop(state: State<'_, AppState>) {
+    state.stop.store(true, Ordering::SeqCst);
+    state.logger.log("parada segura solicitada pelo usuário");
+}
+
+#[tauri::command]
+fn start_write(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: WriteRequest,
+) -> Result<(), String> {
+    // Componentes válidos, sem duplicados (a ordem fixa é do protocolo).
+    let mut components: Vec<Component> = Vec::new();
+    for id in &request.components {
+        let component =
+            Component::from_id(id).ok_or_else(|| format!("componente desconhecido: {id}"))?;
+        if !components.contains(&component) {
+            components.push(component);
+        }
+    }
+    if components.is_empty() {
+        return Err("nenhum componente selecionado".into());
+    }
+    let detected = HidTransport::detect_model();
+    // Europa (Gen 3) não testado em hardware: exige confirmação extra.
+    if detected == Some(Model::Europa) && !request.europa_acknowledged {
+        return Err(
+            "aparelho Europa (Gen 3): o suporte a este modelo não foi testado \
+             em hardware real; confirme o aviso de risco para continuar"
+                .into(),
+        );
+    }
+
+    // Pacote embutido (SHA-256 conferido) ou custom/online já parseado.
+    let (label, bins, package_model) = match request.package_id.as_str() {
+        "custom" | "online" => {
+            let slot = if request.package_id == "online" {
+                &state.online_package
+            } else {
+                &state.custom_package
+            };
+            let guard = slot
+                .lock()
+                .map_err(|_| "estado interno envenenado".to_string())?;
+            let (filename, pkg) = guard
+                .as_ref()
+                .ok_or("nenhum pacote .afw foi lido ainda para este id")?;
+            pkg.bins
+                .validate_sizes_for(pkg.model)
+                .map_err(|e| e.to_string())?;
+            (
+                if request.package_id == "online" {
+                    format!("Atual (online) — {filename}")
+                } else {
+                    format!("Personalizado ({filename})")
+                },
+                pkg.bins.clone(),
+                pkg.model,
+            )
+        }
+        id => {
+            let pkg =
+                packages::embedded_by_id(id).ok_or_else(|| format!("pacote desconhecido: {id}"))?;
+            for line in pkg.verify()? {
+                state.logger.log(&line);
+            }
+            (pkg.label.to_string(), pkg.to_bins(), Model::Mimas)
+        }
+    };
+
+    // Trava modelo × pacote: nunca gravar pacote de um modelo no outro.
+    if let Some(model) = detected {
+        if model != package_model {
+            return Err(format!(
+                "pacote {} não pode ser gravado num aparelho {}: modelos diferentes",
+                package_model.label(),
+                model.label()
+            ));
+        }
+    }
+    let model = detected.unwrap_or(package_model);
+    if model == Model::Europa {
+        state.logger.log(
+            "AVISO: gravação Europa (Gen 3) confirmada pelo usuário; suporte \
+             não testado em hardware real",
+        );
+    }
+
+    if state
+        .writing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("já existe uma gravação em andamento".into());
+    }
+    state.stop.store(false, Ordering::SeqCst);
+
+    let logger = state.logger.clone();
+    let stop = state.stop.clone();
+    // A flag `writing` é liberada pela thread ao terminar, via AppState.
+    let app_for_thread = app.clone();
+    std::thread::spawn(move || {
+        run_write(app_for_thread, logger, stop, model, label, components, bins);
+    });
+    Ok(())
+}
+
+fn run_write(
+    app: AppHandle,
+    logger: Arc<FileLogger>,
+    stop: Arc<AtomicBool>,
+    model: Model,
+    label: String,
+    components: Vec<Component>,
+    bins: a50_protocol::Bins,
+) {
+    let emit_log = |app: &AppHandle, logger: &FileLogger, line: String| {
+        logger.log(&line);
+        let _ = app.emit("write-log", WriteLog { line });
+    };
+
+    emit_log(
+        &app,
+        &logger,
+        format!(
+            "Iniciando gravação do pacote {label}: {}",
+            components
+                .iter()
+                .map(|c| c.code())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+    if let Some(path) = &logger.path {
+        emit_log(&app, &logger, format!("log em arquivo: {}", path.display()));
+    }
+
+    let finish = |app: &AppHandle, success: bool, message: String, state: Option<DeviceState>| {
+        if let Some(app_state) = app.try_state::<AppState>() {
+            app_state.writing.store(false, Ordering::SeqCst);
+        }
+        let _ = app.emit(
+            "write-finished",
+            WriteFinished {
+                success,
+                message,
+                state,
+            },
+        );
+    };
+
+    let transport = match HidTransport::open() {
+        Ok(t) => t,
+        Err(e) => {
+            let message = format!("não consegui abrir o aparelho: {e}");
+            emit_log(&app, &logger, message.clone());
+            finish(&app, false, message, None);
+            return;
+        }
+    };
+    if let Some(info) = a50_protocol::Transport::interface_info(&transport) {
+        emit_log(&app, &logger, format!("interface: {info}"));
+    }
+    if transport.model() != model {
+        let message = format!(
+            "o aparelho aberto é {}, mas o pacote é {}; abortando sem gravar",
+            transport.model().label(),
+            model.label()
+        );
+        emit_log(&app, &logger, message.clone());
+        finish(&app, false, message, None);
+        return;
+    }
+
+    let mut session = Session::new(transport, write_allowlist(&components));
+    let app_events = app.clone();
+    let logger_events = logger.clone();
+    let outcome = write_components(
+        model,
+        &mut session,
+        &components,
+        &bins,
+        &stop,
+        &WriteConfig::default(),
+        &mut move |event| match event {
+            WriteEvent::Log(line) => {
+                logger_events.log(&line);
+                let _ = app_events.emit("write-log", WriteLog { line });
+            }
+            WriteEvent::Progress {
+                component,
+                stage,
+                percent,
+                chunk,
+                chunks,
+                message,
+            } => {
+                let _ = app_events.emit(
+                    "write-progress",
+                    WriteProgress {
+                        component: component.id().to_string(),
+                        stage,
+                        percent,
+                        chunk,
+                        chunks,
+                        message,
+                    },
+                );
+            }
+        },
+    );
+
+    // Releitura final na mesma sessão (leituras estão na allowlist).
+    emit_log(
+        &app,
+        &logger,
+        "relendo o estado do aparelho após a gravação…".into(),
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    let mut final_state = None;
+    for attempt in 1..=5 {
+        let versions = read_versions(&mut session, Duration::from_secs(3), &mut |line| {
+            logger.log(&line);
+        });
+        emit_log(
+            &app,
+            &logger,
+            format!(
+                "estado após gravação (tentativa {attempt}): {}",
+                versions.summary()
+            ),
+        );
+        if versions.any_ok {
+            final_state = Some(DeviceState {
+                connected: true,
+                model: Some(model.id().to_string()),
+                model_label: Some(model.label().to_string()),
+                write_allowed: model.write_allowed(),
+                base_main: versions.base_main,
+                base_radio: versions.base_radio,
+                headset_main: versions.headset_main,
+                headset_radio: versions.headset_radio,
+                battery: versions.battery,
+                interface_info: a50_protocol::Transport::interface_info(&session.transport),
+                error: None,
+            });
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    let message = match &final_state {
+        Some(s) => format!(
+            "{} Estado agora: base {}.{} | headset {}.{}",
+            outcome.message,
+            s.base_main.map(|v| v.to_string()).unwrap_or("?".into()),
+            s.base_radio.map(|v| v.to_string()).unwrap_or("?".into()),
+            s.headset_main.map(|v| v.to_string()).unwrap_or("?".into()),
+            s.headset_radio.map(|v| v.to_string()).unwrap_or("?".into()),
+        ),
+        None => format!(
+            "{} Não consegui reler o estado depois (aparelho ainda reiniciando?); \
+             use \"Ler estado\" em alguns segundos.",
+            outcome.message
+        ),
+    };
+    emit_log(&app, &logger, message.clone());
+    finish(&app, outcome.success, message, final_state);
+}
+
+// ----------------------------------------------------------------- run ---
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_opener::init())
+        .manage(updater::PendingUpdate::default())
+        .setup(|app| {
+            let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(dir) = app.path().app_log_dir() {
+                dirs.push(dir);
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(parent) = exe.parent() {
+                    dirs.push(parent.join("logs"));
+                }
+            }
+            dirs.push(std::env::temp_dir().join("astro-a50-updater-logs"));
+            let logger = Arc::new(FileLogger::new(dirs));
+            if let Some(path) = &logger.path {
+                logger.log(&format!("log em arquivo: {}", path.display()));
+            }
+            app.manage(AppState {
+                custom_package: Mutex::new(None),
+                online_package: Mutex::new(None),
+                writing: AtomicBool::new(false),
+                stop: Arc::new(AtomicBool::new(false)),
+                logger,
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            read_state,
+            list_packages,
+            parse_afw,
+            fetch_latest_firmware,
+            start_write,
+            request_stop,
+            updater::check_app_update,
+            updater::install_app_update,
+            updater::open_repository
+        ])
+        .run(tauri::generate_context!())
+        .expect("erro ao executar o Astro A50 Updater");
+}

@@ -1,0 +1,26 @@
+# Node / Vite
+node_modules/
+dist/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Sistema / editores
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Logs e arquivos locais
+*.log
+.env
+.env.local
+
+# Backend Rust (workspace na raiz)
+target/
+.tools/
+
+# Chave privada de assinatura do updater: nunca commitar
+*.key

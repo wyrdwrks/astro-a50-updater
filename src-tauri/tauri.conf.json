@@ -1,0 +1,65 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    },
+    "windows": [
+      {
+        "height": 820,
+        "label": "main",
+        "minHeight": 780,
+        "minWidth": 760,
+        "resizable": true,
+        "title": "Astro A50 Updater",
+        "width": 1180
+      }
+    ]
+  },
+  "build": {
+    "beforeBuildCommand": "npm run build:web",
+    "beforeDevCommand": "npm run dev:web",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "bundle": {
+    "active": true,
+    "category": "Utility",
+    "createUpdaterArtifacts": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "longDescription": "Astro A50 Updater: lê as versões da base e do headset e grava os pacotes oficiais de firmware (ou um .afw próprio) componente a componente, com retry, parada segura e log em arquivo. Suporta o Astro A50 Gen 4 e o Gen 3; o Gen 3 Europa não foi testado em hardware.",
+    "shortDescription": "Atualização e recuperação do Astro A50 Gen 4 e Gen 3",
+    "targets": [
+      "nsis",
+      "msi"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      },
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      }
+    }
+  },
+  "identifier": "site.wyrdwrks.astro-a50-launcher",
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/wyrdwrks/astro-a50-updater/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVGNTRERjQ2QTEwREQ0QjkKUldTNTFBMmhSdDlVWCtiOGMrdWpTeVBKM2JPakloSGp1TDVyWCtVS0lvclNlNFFBVWdVU0V5U1cK",
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  },
+  "productName": "Astro A50 Updater",
+  "version": "1.0.0"
+}

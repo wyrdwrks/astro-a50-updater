@@ -1,0 +1,16 @@
+[package]
+name = "a50-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Protocolo HID de atualização/recuperação do Astro A50 Gen 4 e Gen 3 (Europa não testado em hardware), sem dependências de SO"
+
+[dependencies]
+# Inflate puro em Rust (miniz_oxide) para extrair os bins do .afw
+# (ZIP com AG no lugar de PK, entradas deflate). Sem backend C/OS.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+# Só para o teste que confere os SHA-256 dos bins em ../../firmware
+# contra o manifest. Em runtime quem confere é o src-tauri.
+sha2 = "0.10"

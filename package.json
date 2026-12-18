@@ -1,0 +1,24 @@
+{
+  "dependencies": {
+    "@tauri-apps/api": "^2"
+  },
+  "description": "Astro A50 Updater — atualização e recuperação do Astro A50 Gen 4 e Gen 3 (Europa não testado em hardware)",
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "name": "astro-a50-updater",
+  "private": true,
+  "scripts": {
+    "build": "tauri build",
+    "build:web": "tsc --noEmit && vite build",
+    "dev": "tauri dev",
+    "dev:web": "vite",
+    "preview": "tauri dev",
+    "preview:web": "vite preview",
+    "tauri": "tauri"
+  },
+  "type": "module"
+}

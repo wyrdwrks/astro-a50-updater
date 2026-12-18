@@ -1,0 +1,103 @@
+# Release pública só por tag: subir uma tag vX.Y.Z compila no Windows,
+# assina os artefatos do updater e sobe instaladores NSIS + MSI e o
+# latest.json para uma release em DRAFT. Publicar o draft é o passo
+# manual que libera a atualização automática (o endpoint
+# releases/latest/download/latest.json só resolve para release
+# publicada) — assim dá para conferir os arquivos antes de qualquer
+# usuário receber a versão.
+#
+# A tag é a única fonte da versão: ninguém edita versão em arquivo
+# nenhum. O scripts/prepare-release.mjs valida a tag e grava a versão
+# no checkout do runner antes do build; nada volta para o repositório
+# (a versão do tauri.conf.json no repo é só a base de desenvolvimento).
+# Sem workflow_dispatch de propósito: release só nasce de tag. Falha
+# transitória se resolve com Re-run jobs na execução da própria tag.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Sem a chave privada o build até geraria instalador, mas sem
+      # assinatura do updater — e aí nenhum app instalado aceitaria a
+      # atualização. Falhar cedo, com a causa nomeada.
+      - name: Validar segredo de assinatura do updater
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Error "Secret TAURI_SIGNING_PRIVATE_KEY ausente. Configure em Settings > Secrets and variables > Actions (ver CONTRIBUTING.md)."
+            exit 1
+          }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # bash porque o PowerShell não expande o glob scripts/*.test.mjs
+      # para comandos nativos. Os testes rodam sobre cópias temporárias
+      # e não tocam o checkout.
+      - name: Testar script de release
+        shell: bash
+        run: node --test scripts/*.test.mjs
+
+      # Grava a versão da tag no tauri.conf.json e nos títulos, só neste
+      # checkout. Tag fora do formato vX.Y.Z (ou dos limites do MSI)
+      # falha aqui, antes de compilar.
+      - name: Aplicar versão da tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node scripts/prepare-release.mjs "$TAG"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: npm ci
+
+      # uploadUpdaterJson é o nome do input no tauri-action v1 (o antigo
+      # includeUpdaterJson foi renomeado). updaterJsonPreferNsis porque o
+      # installMode passive e a instalação por usuário são do NSIS; o MSI
+      # continua na release para instalação manual.
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: Astro A50 Updater ${{ github.ref_name }}
+          releaseBody: |
+            Baixe o instalador NSIS (`.exe`) ou o MSI abaixo.
+
+            Quem já tem o Astro A50 Updater instalado recebe esta versão
+            pela atualização automática do próprio aplicativo — não precisa
+            baixar nada aqui. O `latest.json` é o arquivo que o aplicativo
+            consulta para saber que há versão nova.
+
+            O aplicativo não tem assinatura de código do Windows, então o
+            SmartScreen pode estranhar o instalador na primeira execução.
+          releaseDraft: true
+          prerelease: false
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+          args: --bundles nsis,msi
