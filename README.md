@@ -1,7 +1,7 @@
 # Astro A50 Updater
 
 <div align="center">
-  <img src="https://i.imgur.com/9GONArZ.png" alt="Astro A50 Updater" />
+  <img src="https://i.imgur.com/3b01aj6.png" alt="Astro A50 Updater" />
 </div>
 
 **Atualize e recupere o firmware do seu Astro A50 no Windows — inclusive quando o ASTRO Command Center trava em 75% e o rádio do headset fica em `0`.**
