@@ -77,6 +77,8 @@ npm run build:web
   testáveis com transporte falso, **sem aparelho**. Mudança em lógica de
   protocolo deve vir acompanhada de teste nesse crate.
 - `npm run build:web` garante que o frontend compila sem erro de tipos.
+- A limpeza das notas da release (`src-tauri/src/release_notes.rs`) tem
+  testes unitários próprios: `cargo test -p astro-a50-updater release_notes`.
 - Se a sua mudança mexe na interface, confira o resultado renderizado no
   tamanho real da janela (1180×820): nenhuma tela pode rolar a página — só a
   caixa de registro rola por dentro — e os textos precisam continuar
@@ -186,12 +188,35 @@ nenhum, nem antes nem depois.
 2. O workflow compila no Windows, gera os instaladores **NSIS e MSI**
    assinados e o `latest.json`, e sobe tudo para uma release em **draft**
    com o nome da tag.
-3. **Confira o draft** (instaladores, `latest.json`, notas) e **publique**.
-   Só a publicação libera a atualização automática: enquanto é draft,
-   nenhum aplicativo instalado enxerga a versão. Se algo estiver errado,
-   não publique: apague o draft, corrija e suba uma **nova tag** —
-   depois de publicada, a release não recebe novos arquivos por esse
-   caminho.
+3. **Edite o texto do draft e confira** (instaladores, `latest.json`,
+   notas) antes de **publicar**. O texto que você deixar na release é o
+   que o usuário vê dentro do aplicativo ao receber o aviso de versão
+   nova (veja [Notas da atualização](#notas-da-atualização-no-aplicativo)):
+   o workflow cria o draft com um texto genérico de instalação, então
+   substitua ou complemente com o que mudou nesta versão. Só a
+   publicação libera a atualização automática: enquanto é draft, nenhum
+   aplicativo instalado enxerga a versão. Se algo estiver errado, não
+   publique: apague o draft, corrija e suba uma **nova tag** — depois de
+   publicada, a release não recebe novos arquivos por esse caminho.
+
+### Notas da atualização no aplicativo
+
+Ao detectar uma versão nova, o aplicativo busca o **texto da release
+publicada** daquela tag na API pública do GitHub (sem token) e mostra
+esse texto na tela **Sobre**, limpo do markdown (títulos sem `#`,
+links só com o texto, imagens fora) e cortado nas primeiras linhas.
+Escreva o essencial no começo: é o que aparece sem abrir o GitHub.
+
+Editar o draft antes de publicar é, portanto, o que define as notas
+que o usuário vê. Se o texto da release publicada for editado depois,
+o aplicativo passa a mostrar o texto novo na verificação seguinte.
+
+O texto genérico que o workflow grava ao criar o draft
+(`releaseBody` no `.github/workflows/release.yml`) continua existindo
+como texto inicial do draft e como reserva: ele também vai para o
+campo `notes` do `latest.json`, e é o que o aplicativo mostra se a
+busca na API falhar ou se a release estiver sem texto. Não é preciso
+mexer no workflow para mudar as notas de uma versão — mexa no draft.
 
 A versão que fica no repositório (`version` do
 `src-tauri/tauri.conf.json`, hoje `1.0.0`) é só a **base de

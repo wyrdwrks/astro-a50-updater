@@ -64,6 +64,18 @@ embutida. No Windows o modo de instalação é `passive` e o artefato do
 updater é o NSIS. O processo de release (tag, secrets, chave privada)
 está no `CONTRIBUTING.md` da raiz.
 
+As notas (`body`) não vêm do `notes` do `latest.json` — esse campo
+carrega o texto genérico que o workflow grava ao criar o draft. Ao
+detectar a versão nova, `check_app_update` busca o texto da release
+publicada da tag na API pública do GitHub
+(`repos/wyrdwrks/astro-a50-updater/releases/tags/v{versão}`, sem
+token, timeout de 5 s, teto de 512 KiB, em `spawn_blocking`), limpa o
+markdown para texto puro em `src/release_notes.rs` (módulo puro, com
+testes unitários) e devolve esse texto. Qualquer falha — rede,
+timeout, release sem texto — cai silenciosamente para as notas do
+`latest.json`, também limpas, com o motivo só no log em arquivo: o
+check da abertura nunca vira erro na tela por causa das notas.
+
 ## Log em arquivo
 
 Além dos eventos de log para a tela, cada gravação gera um arquivo

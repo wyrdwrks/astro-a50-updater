@@ -5,9 +5,17 @@
 //! GitHub Releases (ver `plugins.updater` no tauri.conf.json), sem token:
 //! quem garante a origem do instalador é a assinatura conferida com a
 //! chave pública embutida, não o transporte.
+//!
+//! As notas exibidas vêm do texto da release publicada (API pública do
+//! GitHub, tag da versão detectada), não do `notes` do `latest.json`:
+//! esse campo carrega o texto genérico que o workflow grava ao criar o
+//! draft, enquanto o texto da release é o que o mantenedor edita antes
+//! de publicar. Falha nessa busca nunca aparece na tela — cai para as
+//! notas do `latest.json` (ver `release_notes.rs`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -15,6 +23,13 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 pub const REPOSITORY_URL: &str = "https://github.com/wyrdwrks/astro-a50-updater";
+
+/// Notas da release: timeout curto e teto de bytes porque é um enfeite
+/// do check silencioso da abertura — nunca pode atrasar nem quebrar a
+/// detecção da atualização. O JSON da release (com a lista de arquivos)
+/// fica bem abaixo do teto; passar dele vira fallback.
+const RELEASE_NOTES_TIMEOUT: Duration = Duration::from_secs(5);
+const RELEASE_NOTES_MAX_BYTES: u64 = 512 * 1024;
 
 // ------------------------------------------------------------ DTOs IPC ---
 
@@ -76,6 +91,49 @@ fn log(app: &AppHandle, line: &str) {
     }
 }
 
+/// Busca o texto da release da versão detectada na API pública do
+/// GitHub (sem token) e devolve as notas já limpas. Bloqueante: quem
+/// chama roda em `spawn_blocking`. Qualquer erro aqui é só motivo de
+/// fallback para as notas do `latest.json`, nunca erro visível.
+fn fetch_release_notes(version: &str) -> Result<String, String> {
+    let url = crate::release_notes::release_api_url(version)
+        .ok_or_else(|| format!("versão fora do formato esperado: {version}"))?;
+    let bytes = crate::http_get_bytes_with(
+        &url,
+        RELEASE_NOTES_MAX_BYTES,
+        RELEASE_NOTES_TIMEOUT,
+        Some("application/vnd.github+json"),
+        "api.github.com",
+    )?;
+    crate::release_notes::parse_release_notes(&bytes)
+        .ok_or_else(|| "release sem texto aproveitável".to_string())
+}
+
+/// Notas para a tela: texto da release quando a busca funciona, senão
+/// as notas do `latest.json`. O motivo do fallback fica no log.
+async fn release_notes(app: &AppHandle, version: &str, fallback: Option<&str>) -> Option<String> {
+    let version = version.to_string();
+    let fetched = tauri::async_runtime::spawn_blocking(move || fetch_release_notes(&version)).await;
+    let release_notes = match fetched {
+        Ok(Ok(notes)) => Some(notes),
+        Ok(Err(e)) => {
+            log(
+                app,
+                &format!("check_app_update: notas da release indisponíveis ({e}); usando as do latest.json"),
+            );
+            None
+        }
+        Err(e) => {
+            log(
+                app,
+                &format!("check_app_update: busca das notas da release falhou ({e}); usando as do latest.json"),
+            );
+            None
+        }
+    };
+    crate::release_notes::resolve_notes(release_notes, fallback)
+}
+
 // ------------------------------------------------------------- comandos ---
 
 #[tauri::command]
@@ -99,9 +157,12 @@ pub async fn check_app_update(
     };
     match updater.check().await {
         Ok(Some(update)) => {
+            // Notas do texto da release publicada; o `body` do
+            // latest.json é só o fallback silencioso.
+            let body = release_notes(&app, &update.version, update.body.as_deref()).await;
             let info = AppUpdateInfo {
                 version: update.version.clone(),
-                body: update.body.clone(),
+                body,
             };
             log(
                 &app,

@@ -12,6 +12,7 @@
 
 mod logging;
 mod packages;
+mod release_notes;
 mod transport;
 mod updater;
 
@@ -490,13 +491,40 @@ fn feed_url(model: Model) -> String {
     )
 }
 
-#[cfg(not(windows))]
-fn http_get_bytes(_url: &str, _max_bytes: u64) -> Result<Vec<u8>, String> {
-    Err("busca do firmware atual disponível só no Windows".into())
+/// GET do feed oficial de firmware: timeout folgado porque baixa o
+/// `.afw` inteiro; erro nomeia o serviço para a tela.
+fn http_get_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    http_get_bytes_with(
+        url,
+        max_bytes,
+        Duration::from_secs(20),
+        None,
+        "update.astrogaming.com",
+    )
 }
 
+#[cfg(not(windows))]
+pub(crate) fn http_get_bytes_with(
+    _url: &str,
+    _max_bytes: u64,
+    _timeout: Duration,
+    _accept: Option<&str>,
+    _service: &str,
+) -> Result<Vec<u8>, String> {
+    Err("busca online disponível só no Windows".into())
+}
+
+/// GET HTTPS com limite de bytes, timeout e `Accept` opcionais.
+/// Compartilhado entre o feed de firmware e as notas da release do
+/// GitHub (`updater.rs`, timeout curto para não atrasar o check).
 #[cfg(windows)]
-fn http_get_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn http_get_bytes_with(
+    url: &str,
+    max_bytes: u64,
+    timeout: Duration,
+    accept: Option<&str>,
+    service: &str,
+) -> Result<Vec<u8>, String> {
     // Só native-tls (SChannel) compilado: sem selecionar o provider
     // (padrão do ureq é Rustls), a 1ª chamada HTTPS entra em panic.
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -505,14 +533,16 @@ fn http_get_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
                 .provider(ureq::tls::TlsProvider::NativeTls)
                 .build(),
         )
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(timeout))
         .build()
         .into();
-    let mut resp = agent
-        .get(url)
-        .header("User-Agent", "astro-a50-updater")
+    let mut request = agent.get(url).header("User-Agent", "astro-a50-updater");
+    if let Some(accept) = accept {
+        request = request.header("Accept", accept);
+    }
+    let mut resp = request
         .call()
-        .map_err(|e| format!("sem conexão com update.astrogaming.com: {e}"))?;
+        .map_err(|e| format!("sem conexão com {service}: {e}"))?;
     resp.body_mut()
         .with_config()
         .limit(max_bytes)

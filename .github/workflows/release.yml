@@ -87,6 +87,11 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: ${{ github.ref_name }}
+          # Texto inicial do draft — e reserva das notas no app: este
+          # texto também vai para o notes do latest.json. As notas que
+          # o usuário vê no aplicativo são o texto da release
+          # publicada, então edite o draft (o que mudou na versão)
+          # antes de publicar. Ver CONTRIBUTING.md.
           releaseBody: |
             Baixe o instalador NSIS (`.exe`) ou o MSI abaixo.
 
