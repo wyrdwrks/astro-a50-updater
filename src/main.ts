@@ -3,16 +3,33 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import {
+  applyStaticI18n,
+  confirmationWord,
+  getLocale,
+  onLocaleChange,
+  setLocale,
+  t,
+  tp,
+  translateBackendError,
+  translatorFor,
+  type Locale,
+  type MessageKey,
+} from "./i18n";
+import {
   packageSituation,
   type PackageDiffSummary,
 } from "./package-situation";
+import {
+  recoveryPackageId as chooseRecoveryPackageId,
+  recoveryUnavailable,
+} from "./recovery-source";
 
 // ---------------------------------------------------------------------------
 // Contrato IPC com o backend Rust (comandos Tauri, serde em camelCase)
 // ---------------------------------------------------------------------------
 
 type ComponentId = "tx_mcu" | "tx_radio" | "rx_mcu" | "rx_radio";
-type PackageId = "online" | "2019" | "custom";
+type PackageId = "online" | "acc" | "custom";
 
 interface DeviceState {
   connected: boolean;
@@ -95,7 +112,6 @@ interface AppUpdateProgress {
 
 interface ComponentDef {
   id: ComponentId;
-  name: string;
   code: string;
   current: (s: DeviceState) => number | null;
   target: (t: Targets) => number | null;
@@ -104,52 +120,52 @@ interface ComponentDef {
 const COMPONENTS: ComponentDef[] = [
   {
     id: "tx_mcu",
-    name: "Base — principal",
     code: "TX_MCU",
     current: (s) => s.baseMain,
     target: (t) => t.txMcu,
   },
   {
     id: "tx_radio",
-    name: "Base — rádio",
     code: "TX_RADIO",
     current: (s) => s.baseRadio,
     target: (t) => t.txRadio,
   },
   {
     id: "rx_mcu",
-    name: "Headset — principal",
     code: "RX_MCU",
     current: (s) => s.headsetMain,
     target: (t) => t.rxMcu,
   },
   {
     id: "rx_radio",
-    name: "Headset — rádio",
     code: "RX_RADIO",
     current: (s) => s.headsetRadio,
     target: (t) => t.rxRadio,
   },
 ];
 
-function packageDescription(pkg: FirmwarePackage): string {
-  if (pkg.id === "online") {
-    return pkg.model === "europa"
-      ? "Firmware atual do Gen 3 (Europa), do servidor oficial. Não testado em hardware real."
-      : "Firmware atual do Gen 4 (Mimas), do servidor oficial.";
-  }
-  if (pkg.id === "2019") return "Pacote de recuperação do par de fábrica de 2019.";
-  return "Arquivo .afw escolhido por você, lido e conferido pelo programa.";
+function componentName(def: ComponentDef): string {
+  return t(`component.${def.id}` as MessageKey);
 }
 
-const FALLBACK_PACKAGES: FirmwarePackage[] = [
-  {
-    id: "2019",
-    label: "2019 — recuperação",
-    model: "mimas",
-    targets: { txMcu: 35155, txRadio: 43, rxMcu: 34843, rxRadio: 43 },
-  },
-];
+// Rótulo do pacote traduzido pelo id; o label cru do backend nunca é
+// exibido em en. Custom mantém o nome do arquivo escolhido.
+// O programa não distribui firmware: "acc" só existe quando o backend
+// encontra e valida o pacote do ASTRO Command Center clássico
+// instalado neste computador (Gen 4); sem ACC, ele nem é oferecido.
+function packageLabel(pkg: FirmwarePackage): string {
+  if (pkg.id === "online") return t("pkg.online.label");
+  if (pkg.id === "acc") return t("pkg.acc.label");
+  return pkg.label;
+}
+
+function packageDescription(pkg: FirmwarePackage): string {
+  if (pkg.id === "online") {
+    return t(pkg.model === "europa" ? "pkg.online.descEuropa" : "pkg.online.descMimas");
+  }
+  if (pkg.id === "acc") return t("pkg.acc.desc");
+  return t("pkg.custom.desc");
+}
 
 // ---------------------------------------------------------------------------
 // Estado da tela
@@ -157,8 +173,13 @@ const FALLBACK_PACKAGES: FirmwarePackage[] = [
 
 let previewMode = false;
 let deviceState: DeviceState | null = null;
-let packages: FirmwarePackage[] = [...FALLBACK_PACKAGES];
-let selectedPackageId: PackageId = "2019";
+// Nenhum pacote até o backend responder: sem firmware distribuído, a
+// lista só mostra o que existe (ACC instalado, online buscado, .afw).
+let packages: FirmwarePackage[] = [];
+let selectedPackageId: PackageId = "online";
+// Seleção explícita do usuário (ou da Recuperação) não é trocada
+// quando o pacote online chega atrasado.
+let selectionExplicit = false;
 const selectedComponents = new Set<ComponentId>();
 let writing = false;
 let stopRequested = false;
@@ -170,7 +191,7 @@ let onlineFetchState: "idle" | "loading" | "ready" | "offline" = "idle";
 type AppUpdateState = "idle" | "checking" | "uptodate" | "available" | "downloading" | "installed" | "error";
 let appUpdateState: AppUpdateState = "idle";
 let appUpdateInfo: AppUpdate | null = null;
-let appUpdateError = "";
+let appUpdateError: Msg | null = null;
 let appUpdateSilentPending = true;
 // Polling de 1 s em todas as telas (ver refreshState/scheduleStatePoll).
 let activeSection = "estado";
@@ -238,6 +259,7 @@ const btnConfirm = el<HTMLButtonElement>("btn-confirm");
 const appEl = el<HTMLDivElement>("app");
 const btnCollapse = el<HTMLButtonElement>("btn-collapse");
 const btnRecoveryWrite = el<HTMLButtonElement>("btn-recovery-write");
+const btnRecoveryRetry = el<HTMLButtonElement>("btn-recovery-retry");
 const recoveryStatus = el<HTMLParagraphElement>("recovery-status");
 const navWriting = el<HTMLSpanElement>("nav-writing");
 const sideDot = el<HTMLSpanElement>("side-dot");
@@ -268,12 +290,16 @@ const btnRepo = el<HTMLButtonElement>("btn-repo");
 const appRepoHint = el<HTMLSpanElement>("app-repo-hint");
 const appUpdateStatus = el<HTMLParagraphElement>("app-update-status");
 const appUpdateNotes = el<HTMLParagraphElement>("app-update-notes");
+const btnAppUpdateNotesFull = el<HTMLButtonElement>("btn-app-update-notes-full");
 const appUpdateProgress = el<HTMLDivElement>("app-update-progress");
 const appUpdateBar = el<HTMLDivElement>("app-update-bar");
 const appUpdateFill = el<HTMLDivElement>("app-update-fill");
 const appUpdateProgressText = el<HTMLSpanElement>("app-update-progress-text");
 const btnCheckAppUpdate = el<HTMLButtonElement>("btn-check-app-update");
 const btnInstallAppUpdate = el<HTMLButtonElement>("btn-install-app-update");
+const langButtons = Array.from(
+  document.querySelectorAll<HTMLButtonElement>(".lang-switch__btn"),
+);
 const navItems = Array.from(document.querySelectorAll<HTMLButtonElement>(".nav__item"));
 const panels = Array.from(document.querySelectorAll<HTMLElement>("[data-panel]"));
 
@@ -287,6 +313,8 @@ function showSection(name: string): void {
     else item.removeAttribute("aria-current");
   }
   for (const panel of panels) panel.hidden = panel.dataset.panel !== name;
+  // Notas truncadas só dá para medir com o painel visível.
+  if (name === "sobre") scheduleNotesTruncationCheck();
   // Sincronização contínua: Estado e Atualização relêem completo ao
   // entrar; as demais telas fazem a leitura leve. O polling de 1 s
   // segue em qualquer tela (sidebar sempre coerente).
@@ -303,7 +331,10 @@ for (const item of navItems) {
 btnCollapse.addEventListener("click", () => {
   const collapsed = appEl.classList.toggle("is-collapsed");
   btnCollapse.setAttribute("aria-expanded", String(!collapsed));
-  btnCollapse.setAttribute("aria-label", collapsed ? "Expandir menu lateral" : "Recolher menu lateral");
+  btnCollapse.setAttribute(
+    "aria-label",
+    t(collapsed ? "collapse.expand" : "collapse.collapse"),
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -316,13 +347,88 @@ function fmtVersion(main: number | null, radio: number | null): string {
 }
 
 function fmtNumber(value: number | null): string {
-  return value === null ? "desconhecida" : String(value);
+  return value === null ? t("comp.unknown") : String(value);
 }
 
+// Erro do backend "err:<codigo>|<detalhe>" traduzido pelo dicionário;
+// texto fora do formato passa como veio (ver i18n.ts).
 function errorText(err: unknown): string {
-  if (typeof err === "string") return err;
-  if (err instanceof Error) return err.message;
-  return String(err);
+  return translateBackendError(err);
+}
+
+// Códigos de estágio/progresso do backend viram texto do idioma ativo.
+function stageText(stage: string): string {
+  const key = `stage.${stage}` as MessageKey;
+  const text = t(key);
+  return text === key ? stage : text;
+}
+
+function finishedMessage(message: string): string {
+  // Sucesso: "ok:write-complete|<componentes>[;final-state-unread]".
+  if (message.startsWith("ok:write-complete")) {
+    const rest = message.slice("ok:write-complete".length).replace(/^\|/, "");
+    const unread = rest.includes(";final-state-unread");
+    const components = rest.replace(";final-state-unread", "").trim();
+    let text = components
+      ? t("result.writeComplete", { components })
+      : t("result.done");
+    if (unread) text += ` ${t("result.finalStateUnread")}`;
+    return text;
+  }
+  return errorText(message);
+}
+
+function appUpdateProgressMessage(message: string): string {
+  if (message.startsWith("err:")) return errorText(message);
+  const [code, version] = message.split("|", 2);
+  switch (code) {
+    case "update-downloading":
+      return version
+        ? t("appUpdate.progress.downloadingVersion", { version })
+        : t("appUpdate.progress.downloading");
+    case "update-installing":
+      return t("appUpdate.progress.installing");
+    case "update-installed-restarting":
+      return t("appUpdate.progress.restarting");
+    default:
+      return message;
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+// Mensagem guardada como chave+parâmetros para re-renderizar no idioma
+// novo sem perder o estado (status, erro do .afw, updater, resultado).
+// Parâmetro pode ser outra chave ou um erro do backend ainda cru.
+type MsgParam =
+  | string
+  | number
+  | { key: MessageKey; params?: Record<string, MsgParam> }
+  | { backendError: unknown };
+
+interface Msg {
+  key: MessageKey;
+  params?: Record<string, MsgParam>;
+}
+
+function renderMsg(msg: Msg): string {
+  if (!msg.params) return t(msg.key);
+  const resolved: Record<string, string | number> = {};
+  for (const [name, value] of Object.entries(msg.params)) {
+    resolved[name] =
+      typeof value === "object"
+        ? "backendError" in value
+          ? errorText(value.backendError)
+          : renderMsg(value)
+        : value;
+  }
+  return t(msg.key, resolved);
 }
 
 function isEuropa(): boolean {
@@ -367,14 +473,25 @@ function visiblePackages(): FirmwarePackage[] {
   return orderPackages(list);
 }
 
-function selectedPackage(): FirmwarePackage {
+function selectedPackage(): FirmwarePackage | null {
   const visible = visiblePackages();
-  return visible.find((p) => p.id === selectedPackageId) ?? visible[0] ?? packages[0];
+  return visible.find((p) => p.id === selectedPackageId) ?? visible[0] ?? null;
 }
 
+// Recuperação (ACC instalado) primeiro, depois Atual (online);
+// arquivo manual por último. A ordem é só visual: a seleção padrão
+// continua sendo o Atual (online) fora da recuperação.
 function orderPackages(list: FirmwarePackage[]): FirmwarePackage[] {
-  const rank: Record<PackageId, number> = { "2019": 0, custom: 1, online: 2 };
+  const rank: Record<PackageId, number> = { acc: 0, online: 1, custom: 2 };
   return [...list].sort((a, b) => rank[a.id] - rank[b.id]);
+}
+
+// Pacote do ACC instalado presente para o modelo conectado (Gen 4).
+function accPackagePresent(): boolean {
+  const model = deviceState?.model;
+  return packages.some(
+    (p) => p.id === "acc" && (!model || p.model === model),
+  );
 }
 
 function componentDef(id: ComponentId): ComponentDef {
@@ -393,22 +510,20 @@ function setHealthChip(node: HTMLElement, text: string, kind: "ok" | "warn" | ""
 function renderState(): void {
   const s = deviceState;
   if (!s) {
-    stateModel.textContent = previewMode ? "Aparelho não verificado" : "Procurando seu Astro A50";
-    stateHealth.textContent = previewMode
-      ? "Não foi possível verificar o aparelho neste ambiente."
-      : "Estamos verificando a base e o headset.";
-    stateNext.textContent = previewMode
-      ? "Abra o aplicativo compilado para ver as informações do aparelho."
-      : "Isso leva só alguns instantes.";
+    stateModel.textContent = t(previewMode ? "state.unverified" : "state.searching");
+    stateHealth.textContent = t(
+      previewMode ? "state.cannotVerifyHere" : "state.checkingBaseHeadset",
+    );
+    stateNext.textContent = t(previewMode ? "state.openCompiled" : "state.fewMoments");
     stateBase.textContent = "—";
     stateHeadset.textContent = "—";
     stateBattery.textContent = "—";
     stateBatteryFill.style.width = "0%";
-    stateBatteryHelp.textContent = "Carga ainda não verificada.";
-    stateConnectionHelp.textContent = "Conexão ainda não verificada.";
+    stateBatteryHelp.textContent = t("battery.notChecked");
+    stateConnectionHelp.textContent = t("connection.notChecked");
     stateInterface.textContent = "—";
-    setHealthChip(stateBaseHealth, "Verificando", "");
-    setHealthChip(stateHeadsetHealth, "Verificando", "");
+    setHealthChip(stateBaseHealth, t("chip.checking"), "");
+    setHealthChip(stateHeadsetHealth, t("chip.checking"), "");
     europaBanner.hidden = true;
     stateHint.hidden = true;
     renderRecovery();
@@ -416,33 +531,34 @@ function renderState(): void {
   }
 
   const zeroRadios = zeroRadioComponents(s);
-  const zeroNames = zeroRadios.map((id) =>
-    id === "tx_radio" ? "rádio da base" : "rádio do headset",
-  );
   const modelName = s.modelLabel ?? (s.model === "europa" ? "Astro A50 Gen 3 (Europa)" : s.model === "mimas" ? "Astro A50 Gen 4 (Mimas)" : "Astro A50");
 
   if (!s.connected) {
-    stateModel.textContent = "Nenhum aparelho encontrado";
-    stateHealth.textContent = "Não conseguimos falar com a base pelo USB.";
-    stateNext.textContent = "Confira se a base está ligada ao computador, se a chave está em PC e se o headset está encaixado e ligado. Esta tela confere de novo a cada segundo.";
+    stateModel.textContent = t("state.notFoundModel");
+    stateHealth.textContent = t("state.noUsbTalk");
+    stateNext.textContent = t("state.notFoundNext");
   } else if (!s.headsetResponding) {
     stateModel.textContent = modelName;
-    stateHealth.textContent =
-      s.headsetRadio === 0
-        ? "A base está conectada, mas o headset está desligado ou fora de alcance — e o rádio dele está em 0."
-        : "A base está conectada, mas o headset está desligado ou fora de alcance.";
-    stateNext.textContent =
-      s.headsetRadio === 0
-        ? "Ligue o headset ou encaixe na base para recuperar o rádio dele. Sem o headset, só a base pode ser gravada."
-        : "Ligue o headset ou encaixe na base para carregar. Esta tela confere de novo a cada segundo.";
+    stateHealth.textContent = t(
+      s.headsetRadio === 0 ? "state.baseOffZero" : "state.baseOff",
+    );
+    stateNext.textContent = t(
+      s.headsetRadio === 0 ? "state.headsetOffZeroNext" : "state.headsetOffNext",
+    );
   } else if (zeroRadios.length > 0) {
     stateModel.textContent = modelName;
-    stateHealth.textContent = `Encontramos um problema: o ${zeroNames.join(" e o ")} está em 0.`;
-    stateNext.textContent = "Isso pode impedir a parte sem fio de funcionar. Abra Recuperação para corrigir só a parte afetada.";
+    stateHealth.textContent = t(
+      zeroRadios.length > 1
+        ? "state.zeroProblemBoth"
+        : zeroRadios[0] === "tx_radio"
+          ? "state.zeroProblemBase"
+          : "state.zeroProblemHeadset",
+    );
+    stateNext.textContent = t("state.zeroNext");
   } else {
     stateModel.textContent = modelName;
-    stateHealth.textContent = "Tudo certo por aqui.";
-    stateNext.textContent = "A base e o headset responderam. Você pode usar o aparelho ou verificar se há uma atualização.";
+    stateHealth.textContent = t("state.allGood");
+    stateNext.textContent = t("state.allGoodNext");
   }
 
   stateBase.textContent = fmtVersion(s.baseMain, s.baseRadio);
@@ -451,18 +567,22 @@ function renderState(): void {
   stateBase.classList.toggle("is-zero", s.baseRadio === 0);
   setHealthChip(
     stateBaseHealth,
-    !s.connected ? "Não encontrada" : s.baseRadio === 0 ? "Precisa de recuperação" : "Funcionando",
+    !s.connected
+      ? t("chip.notFoundBase")
+      : s.baseRadio === 0
+        ? t("chip.needsRecovery")
+        : t("chip.working"),
     !s.connected || s.baseRadio === 0 ? "warn" : "ok",
   );
   setHealthChip(
     stateHeadsetHealth,
     !s.connected
-      ? "Não encontrado"
+      ? t("chip.notFoundHeadset")
       : !s.headsetResponding
-        ? "Desconectado"
+        ? t("chip.disconnected")
         : s.headsetRadio === 0
-          ? "Precisa de recuperação"
-          : "Funcionando",
+          ? t("chip.needsRecovery")
+          : t("chip.working"),
     !s.connected || !s.headsetResponding || s.headsetRadio === 0 ? "warn" : "ok",
   );
 
@@ -475,17 +595,16 @@ function renderState(): void {
   stateBattery.textContent = battery === null ? "—" : `${battery}%`;
   stateBatteryFill.style.width = battery === null ? "0%" : `${battery}%`;
   stateBatteryFill.classList.toggle("is-low", battery !== null && battery <= 20 && !charging);
-  stateBatteryHelp.textContent = battery === null
-    ? s.connected && !s.headsetResponding
-      ? "Headset desconectado. Ligue o headset ou encaixe na base para ver a carga."
-      : "Não foi possível verificar a carga."
-    : battery <= 20
-      ? charging
-        ? "Carga baixa, mas já está carregando na base."
-        : "Carga baixa. Deixe o headset encaixado na base para carregar."
-      : charging
-        ? "Carregando na base."
-        : "Carga suficiente para usar e atualizar.";
+  stateBatteryHelp.textContent =
+    battery === null
+      ? t(
+          s.connected && !s.headsetResponding
+            ? "battery.disconnected"
+            : "battery.cannotCheck",
+        )
+      : battery <= 20
+        ? t(charging ? "battery.lowCharging" : "battery.low")
+        : t(charging ? "battery.charging" : "battery.enough");
 
   // Path HID é longo: resumo na tela, texto integral no title.
   const info = s.interfaceInfo ?? "";
@@ -497,52 +616,35 @@ function renderState(): void {
       ? `VID ${vid.toUpperCase()} · PID ${pid.toUpperCase()}${iface ? ` · interface ${iface}` : ""}`
       : info || "—";
   stateInterface.title = info;
-  stateConnectionHelp.textContent = s.connected
-    ? "A base está conectada ao computador pelo USB."
-    : "A base não respondeu pelo USB.";
+  stateConnectionHelp.textContent = t(
+    s.connected ? "connection.usbOk" : "connection.usbFail",
+  );
 
   const isEuropa = s.model === "europa";
   europaBanner.hidden = !isEuropa;
   if (brandSub) brandSub.textContent = isEuropa ? "Gen 3" : "Gen 4";
   sideBase.textContent = fmtVersion(s.baseMain, s.baseRadio);
   sideHeadset.textContent = fmtVersion(s.headsetMain, s.headsetRadio);
-  if (!writing && s.connected && !s.headsetResponding) {
-    sideDot.className = "dot is-busy";
-    sideStatusText.textContent = "Base conectada · headset desligado";
-  } else if (!writing && s.connected) {
-    sideDot.className = "dot is-ok";
-    sideStatusText.textContent = "Aparelho conectado";
-  }
   // Selo do hero coerente com a presença: base sem headset não é
-  // "aparelho conectado" verde.
+  // "aparelho conectado" verde (sidebar acompanha via sideKey).
   if (!writing) {
     if (s.connected && s.headsetResponding) {
-      stateStatus.className = "connection-pill connection-pill--ok";
-      stateStatusText.textContent = "Aparelho conectado";
+      setStatus("pill.connected", "ok");
     } else if (s.connected) {
-      stateStatus.className = "connection-pill connection-pill--busy";
-      stateStatusText.textContent = "Base conectada";
+      setStatus("pill.baseConnected", "busy", undefined, "side.baseOnly");
     } else {
-      stateStatus.className = "connection-pill connection-pill--error";
-      stateStatusText.textContent = "Aparelho não encontrado";
+      setStatus("pill.notFound", "error");
     }
-    stateStatus.title = stateStatusText.textContent;
   }
-  recoveryWhat.innerHTML = isEuropa
-    ? "Ela grava <strong>só o(s) rádio(s) em 0</strong>, com o firmware oficial " +
-      "Ozmo v42 do pacote Europa. Os demais componentes não são tocados. " +
-      "Atenção: o suporte ao Gen 3 não foi testado em hardware real."
-    : "Ela grava <strong>só o(s) rádio(s) em 0</strong>, com o firmware oficial " +
-      "Avnera v43 do pacote 2019. Os demais componentes não são tocados.";
-  recoveryStep2.textContent = isEuropa
-    ? "Toque no botão abaixo para gravar só o(s) rádio(s) em 0, com o pacote oficial Europa (Atual online)."
-    : "Toque no botão abaixo para gravar só o(s) rádio(s) em 0, com o pacote 2019.";
-
   recoveryIndication.hidden = !(s.connected && zeroRadios.length > 0);
   if (zeroRadios.length > 0) {
-    recoveryIndicationText.innerHTML =
-      `<strong>${zeroNames.join(" e ")} em 0.</strong> ` +
-      "A recuperação grava só o rádio afetado.";
+    recoveryIndicationText.innerHTML = t(
+      zeroRadios.length > 1
+        ? "rec.indicationBoth"
+        : zeroRadios[0] === "tx_radio"
+          ? "rec.indicationBase"
+          : "rec.indicationHeadset",
+    );
   }
   renderRecovery();
   stateHint.hidden = true;
@@ -565,22 +667,59 @@ function zeroRadioComponents(s: DeviceState | null): ComponentId[] {
   );
 }
 
-function recoveryPackageId(): PackageId {
-  return isEuropa() ? "online" : "2019";
+// Fonte da recuperação (lógica pura em recovery-source): Gen 4 usa o
+// ACC instalado quando presente, senão o Atual (online) já buscado;
+// Gen 3 só o online. Null = nenhuma fonte disponível agora.
+function recoveryPackageId(): PackageId | null {
+  const model = deviceState?.model;
+  const present = packages
+    .filter((pkg) => !model || pkg.model === model)
+    .map((pkg) => pkg.id);
+  return chooseRecoveryPackageId(model, present);
 }
 
 function recoveryPackageReady(): boolean {
+  return recoveryPackageId() !== null;
+}
+
+// Sem ACC e sem internet (busca online falhou): a tela explica as
+// opções em vez de oferecer pacote inexistente.
+function recoverySourceUnavailable(): boolean {
   const model = deviceState?.model;
-  return packages.some(
-    (p) => p.id === recoveryPackageId() && (!model || p.model === model),
-  );
+  const present = packages
+    .filter((pkg) => !model || pkg.model === model)
+    .map((pkg) => pkg.id);
+  return recoveryUnavailable(model, present, onlineFetchState);
+}
+
+// Textos "o que será corrigido"/passo 2 conforme a fonte real.
+function renderRecoveryTexts(): void {
+  if (isEuropa()) {
+    recoveryWhat.innerHTML = t("recovery.whatEuropa");
+    recoveryStep2.textContent = t("recovery.step2Europa");
+    return;
+  }
+  const source = recoveryPackageId();
+  if (source === "acc") {
+    recoveryWhat.innerHTML = t("recovery.whatMimasAcc");
+    recoveryStep2.textContent = t("recovery.step2MimasAcc");
+  } else if (source === "online") {
+    recoveryWhat.innerHTML = t("recovery.whatMimasOnline");
+    recoveryStep2.textContent = t("recovery.step2MimasOnline");
+  } else if (recoverySourceUnavailable()) {
+    recoveryWhat.innerHTML = t("recovery.whatMimasUnavailable");
+    recoveryStep2.textContent = t("recovery.step2MimasUnavailable");
+  } else {
+    // Ainda buscando (ACC instalado e/ou online): texto do caminho
+    // online, que é o que está sendo procurado.
+    recoveryWhat.innerHTML = t("recovery.whatMimasOnline");
+    recoveryStep2.textContent = t("recovery.step2MimasOnline");
+  }
 }
 
 function recoveryWriteLabel(zero: ComponentId[]): string {
-  if (zero.length > 1) return "Gravar rádios da base e do headset";
-  return zero[0] === "tx_radio"
-    ? "Gravar rádio da base"
-    : "Gravar rádio do headset";
+  if (zero.length > 1) return t("recovery.btnBoth");
+  return t(zero[0] === "tx_radio" ? "recovery.btnBase" : "recovery.btnHeadset");
 }
 
 // Estado vazio da Recuperação: sem rádio gravável em 0, os cards de
@@ -593,14 +732,8 @@ const RECOVERY_EMPTY_ICONS = {
     '<svg viewBox="0 0 24 24" width="34" height="34"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 7.5V12l3 2" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>',
 } as const;
 
-const RECOVERY_PURPOSE =
-  "Esta tela é para quando uma atualização trava e um rádio passa a ler 0: " +
-  "a recuperação grava <strong>só o rádio afetado</strong>, com o firmware " +
-  "oficial, sem tocar nos demais componentes.";
-const RECOVERY_HARD_RESET =
-  "Se o headset não responder, faça o <strong>hard reset</strong>: tire o " +
-  "headset da base e segure <strong>Game + Dolby por 30 segundos</strong>. " +
-  "Depois encaixe de novo e confira o estado.";
+const recoveryPurpose = (): string => t("recovery.purpose");
+const recoveryHardReset = (): string => t("recovery.hardReset");
 
 function showRecoveryEmpty(
   kind: keyof typeof RECOVERY_EMPTY_ICONS,
@@ -626,10 +759,12 @@ function showRecoveryEmpty(
   recoveryWhatCard.hidden = true;
   recoveryHowCard.hidden = true;
   btnRecoveryWrite.hidden = true;
+  btnRecoveryRetry.hidden = true;
 }
 
 // Recuperação grava direto daqui; sem rádio em 0, nada é oferecido.
 function renderRecovery(): void {
+  renderRecoveryTexts();
   const zero = zeroRadioComponents(deviceState);
   const headsetZeroBlocked =
     headsetWriteBlocked() &&
@@ -637,74 +772,64 @@ function renderRecovery(): void {
   btnRecoveryWrite.textContent = recoveryWriteLabel(zero);
   if (!deviceState?.connected) {
     if (deviceState === null && !previewMode) {
-      recoveryStatus.textContent = "Verificando o aparelho…";
+      recoveryStatus.textContent = t("recovery.checking");
       showRecoveryEmpty(
         "neutral",
-        "Verificando o aparelho…",
-        "Estamos lendo a base e o headset para saber se algum rádio está em 0.",
-        RECOVERY_PURPOSE,
+        t("recovery.checking"),
+        t("recovery.checkingPurpose"),
+        recoveryPurpose(),
       );
     } else if (previewMode) {
-      recoveryStatus.textContent =
-        "Abra o aplicativo compilado e conecte o aparelho para verificar se algum rádio precisa de recuperação.";
+      recoveryStatus.textContent = t("recovery.unverifiedText");
       showRecoveryEmpty(
         "neutral",
-        "Aparelho não verificado",
-        "Abra o aplicativo compilado e conecte o aparelho para verificar se algum rádio precisa de recuperação.",
-        RECOVERY_PURPOSE,
+        t("recovery.unverifiedTitle"),
+        t("recovery.unverifiedText"),
+        recoveryPurpose(),
       );
     } else {
-      recoveryStatus.textContent =
-        "Conecte o aparelho para verificar se algum rádio precisa de recuperação.";
+      recoveryStatus.textContent = t("recovery.statusNotConnected");
       showRecoveryEmpty(
         "neutral",
-        "Aparelho não conectado",
-        "Conecte o aparelho para verificar se algum rádio precisa de recuperação. " +
-          "Confira o cabo USB e a chave da base em PC.",
-        RECOVERY_PURPOSE,
+        t("recovery.notConnectedTitle"),
+        t("recovery.notConnectedText"),
+        recoveryPurpose(),
       );
     }
     return;
   }
   if (zero.length === 0) {
     if (writing) {
-      recoveryStatus.textContent = "Gravando. Acompanhe no Registro.";
+      recoveryStatus.textContent = t("recovery.statusWriting");
       showRecoveryEmpty(
         "neutral",
-        "Gravando…",
-        "Acompanhe o progresso no Registro e não desconecte nada até terminar.",
+        t("recovery.writingTitle"),
+        t("recovery.writingText"),
         "",
       );
     } else if (headsetZeroBlocked) {
-      recoveryStatus.textContent =
-        "O rádio do headset está em 0, mas o headset está desconectado. " +
-        "Ligue o headset ou encaixe na base para recuperar; sem ele, só a base pode ser gravada.";
+      recoveryStatus.textContent = t("recovery.headsetZeroBlockedStatus");
       showRecoveryEmpty(
         "warn",
-        "O rádio do headset está em 0, mas o headset está desconectado.",
-        "Ligue o headset ou encaixe na base para recuperar o rádio dele; " +
-          "sem o headset, só a base pode ser gravada.",
-        RECOVERY_HARD_RESET,
+        t("recovery.headsetZeroBlockedTitle"),
+        t("recovery.headsetZeroBlockedText"),
+        recoveryHardReset(),
       );
     } else if (!deviceState.headsetResponding) {
-      recoveryStatus.textContent =
-        "O headset está desconectado. Ligue o headset ou encaixe na base " +
-        "para verificar o rádio dele.";
+      recoveryStatus.textContent = t("recovery.headsetDisconnectedStatus");
       showRecoveryEmpty(
         "warn",
-        "Headset desconectado",
-        "A base está conectada, mas o headset está desligado ou fora de " +
-          "alcance, então não dá para confirmar o rádio dele. Ligue o " +
-          "headset ou encaixe na base e confira de novo.",
-        RECOVERY_HARD_RESET,
+        t("recovery.headsetDisconnectedTitle"),
+        t("recovery.headsetDisconnectedText"),
+        recoveryHardReset(),
       );
     } else {
-      recoveryStatus.textContent = "Nenhum rádio está em 0. Nada precisa de recuperação.";
+      recoveryStatus.textContent = t("recovery.okTitle");
       showRecoveryEmpty(
         "ok",
-        "Nenhum rádio está em 0. Nada precisa de recuperação.",
-        RECOVERY_PURPOSE,
-        `<strong>Agora você não precisa fazer nada.</strong> ${RECOVERY_HARD_RESET}`,
+        t("recovery.okTitle"),
+        recoveryPurpose(),
+        t("recovery.okNextLead") + recoveryHardReset(),
       );
     }
     return;
@@ -712,34 +837,82 @@ function renderRecovery(): void {
   recoveryEmpty.hidden = true;
   recoveryWhatCard.hidden = false;
   recoveryHowCard.hidden = false;
-  btnRecoveryWrite.hidden = false;
   const ready = recoveryPackageReady();
+  const unavailable = !ready && recoverySourceUnavailable();
+  // Sem fonte, o botão de gravar some (nada de pacote inexistente) e
+  // entra o Tentar de novo, que relê o ACC instalado e busca online.
+  btnRecoveryWrite.hidden = unavailable;
+  btnRecoveryRetry.hidden =
+    ready || writing || onlineFetchState === "loading";
+  btnRecoveryRetry.textContent = t("recovery.retryBtn");
+  btnRecoveryRetry.disabled =
+    previewMode || onlineFetchState === "loading" ||
+    appUpdateState === "downloading";
   btnRecoveryWrite.disabled =
     writing || previewMode || deviceState.writeAllowed === false || !ready ||
     appUpdateState === "downloading";
   recoveryStatus.textContent = writing
-    ? "Gravando. Acompanhe no Registro."
-    : !ready
-      ? onlineFetchState === "loading"
-        ? "Buscando o pacote oficial de recuperação…"
-        : "O pacote oficial de recuperação ainda não foi conferido. Verifique a conexão e toque em Atualizar na tela Estado."
-      : `Será gravado só ${zero.length > 1 ? "os rádios em 0" : "o rádio em 0"}, ` +
-        `com o pacote ${isEuropa() ? "oficial Europa (Atual online)" : "2019"}.` +
-        (headsetZeroBlocked
-          ? " O rádio do headset também está em 0, mas só poderá ser recuperado com o headset ligado ou encaixado."
-          : "");
+    ? t("recovery.statusWriting")
+    : unavailable && !isEuropa()
+      ? t("recovery.statusUnavailable")
+      : !ready
+        ? t(
+            onlineFetchState === "loading" || onlineFetchState === "idle"
+              ? "recovery.statusNotReadyLoading"
+              : "recovery.statusNotReady",
+          )
+        : t(zero.length > 1 ? "recovery.statusWillWriteBoth" : "recovery.statusWillWriteOne", {
+            pkg: t(
+              isEuropa()
+                ? "recovery.pkgEuropa"
+                : recoveryPackageId() === "acc"
+                  ? "recovery.pkgAcc"
+                  : "recovery.pkgOnline",
+            ),
+          }) +
+          (headsetZeroBlocked ? t("recovery.statusHeadsetZeroAlso") : "");
 }
 
-// Prepara a recuperação: pacote do modelo, só o(s) rádio(s) em 0.
+// Prepara a recuperação: fonte real do modelo, só o(s) rádio(s) em 0.
+// Com ACC instalado usa ele; sem ACC busca o Atual online (e relê a
+// lista, para o ACC recém-instalado aparecer sem reiniciar o programa).
 function prepareRecovery(): void {
-  selectedPackageId = recoveryPackageId();
-  if (isEuropa() && !recoveryPackageReady()) {
-    void fetchLatestFirmware().then(() => {
-      if (zeroRadioComponents(deviceState).length > 0) prepareRecoverySelection();
-      renderRecovery();
-    });
+  const source = recoveryPackageId();
+  if (source) {
+    selectedPackageId = source;
+    selectionExplicit = true;
+    prepareRecoverySelection();
+    return;
   }
   prepareRecoverySelection();
+  void refreshRecoverySources();
+}
+
+// Relê os pacotes locais (ACC instalado) e, se ainda faltar fonte,
+// busca o firmware atual online. Falhando os dois, renderRecovery
+// mostra as opções (internet, instalar o ACC clássico, .afw manual).
+async function refreshRecoverySources(): Promise<void> {
+  await loadPackages();
+  const source = recoveryPackageId();
+  if (source) {
+    selectedPackageId = source;
+    selectionExplicit = true;
+    if (zeroRadioComponents(deviceState).length > 0) {
+      prepareRecoverySelection();
+    }
+    renderRecovery();
+    return;
+  }
+  await fetchLatestFirmware();
+  const fetched = recoveryPackageId();
+  if (fetched) {
+    selectedPackageId = fetched;
+    selectionExplicit = true;
+  }
+  if (zeroRadioComponents(deviceState).length > 0) {
+    prepareRecoverySelection();
+  }
+  renderRecovery();
 }
 
 function prepareRecoverySelection(): void {
@@ -772,17 +945,43 @@ function maybeAutoOpenRecovery(): void {
   showSection("recuperacao");
 }
 
-function setStatus(text: string, kind: "ok" | "error" | "busy" | ""): void {
+type StatusKind = "ok" | "error" | "busy" | "";
+
+interface StatusMsg extends Msg {
+  kind: StatusKind;
+  sideKey?: MessageKey;
+}
+
+let lastStatus: StatusMsg = { key: "pill.checking", kind: "busy" };
+
+function setStatus(
+  key: MessageKey,
+  kind: StatusKind,
+  params?: Record<string, MsgParam>,
+  sideKey?: MessageKey,
+): void {
+  lastStatus = { key, kind, params, sideKey };
+  applyStatus();
+}
+
+function applyStatus(): void {
+  const text = renderMsg(lastStatus);
   stateStatusText.textContent = text;
-  stateStatus.className = "connection-pill" + (kind ? ` connection-pill--${kind}` : "");
+  stateStatus.className =
+    "connection-pill" + (lastStatus.kind ? ` connection-pill--${lastStatus.kind}` : "");
   stateStatus.title = text;
-  sideDot.className = "dot" + (kind ? ` is-${kind}` : "");
+  sideDot.className = "dot" + (lastStatus.kind ? ` is-${lastStatus.kind}` : "");
   sideStatusText.textContent = writing
-    ? "Gravando firmware…"
-    : kind === "ok" ? "Aparelho conectado"
-    : kind === "error" ? "Aparelho não encontrado"
-    : kind === "busy" ? "Lendo o aparelho…"
-    : "Modo preview";
+    ? t("side.writing")
+    : lastStatus.sideKey
+      ? t(lastStatus.sideKey)
+      : lastStatus.kind === "ok"
+        ? t("side.connected")
+        : lastStatus.kind === "error"
+          ? t("side.notFound")
+          : lastStatus.kind === "busy"
+            ? t("side.reading")
+            : t("side.preview");
 }
 
 // ---------------------------------------------------------------------------
@@ -852,12 +1051,15 @@ function renderPackageSituation(): void {
       headsetWriteBlocked() &&
       knownZeroRadioComponents(deviceState).includes("rx_radio"),
     onlineFetchState,
-    selectedId: selected.id,
-    selectedLabel: selected.label,
-    selectedDiff: packageDiffSummary(selected),
+    translator: translatorFor(getLocale()),
+    selectedId: selected?.id ?? "",
+    selectedLabel: selected ? packageLabel(selected) : "",
+    selectedDiff: selected
+      ? packageDiffSummary(selected)
+      : { baseDiff: 0, baseUnknown: 0, headsetDiff: 0, headsetUnknown: 0 },
     onlineDiff: online ? packageDiffSummary(online) : null,
     installedId: installed?.id ?? null,
-    installedLabel: installed?.label ?? null,
+    installedLabel: installed ? packageLabel(installed) : null,
   });
   packageSituationEl.className =
     "package-situation" + (result.kind ? ` package-situation--${result.kind}` : "");
@@ -886,11 +1088,21 @@ function renderPackages(): void {
   const focusKey = focusedInputKey(packageList);
   renderPackageSituation();
   packageList.innerHTML = "";
-  for (const pkg of visiblePackages()) {
+  const visible = visiblePackages();
+  const effectiveSelectedId = selectedPackage()?.id ?? null;
+  if (visible.length === 0 && !previewMode && onlineFetchState === "offline") {
+    // Nenhum pacote existe agora: dizer as opções em vez de uma
+    // lista vazia (o status online abaixo detalha a falha).
+    const empty = document.createElement("p");
+    empty.className = "package-empty";
+    empty.textContent = t("pkg.noneAvailable");
+    packageList.append(empty);
+  }
+  for (const pkg of visible) {
     const label = document.createElement("label");
     label.className =
       "package-card" +
-      (pkg.id === selectedPackageId ? " is-selected" : "") +
+      (pkg.id === effectiveSelectedId ? " is-selected" : "") +
       (packageDiffCount(pkg) === 0 ? " is-installed" : "") +
       (writing ? " is-disabled" : "");
 
@@ -899,10 +1111,11 @@ function renderPackages(): void {
     radio.name = "package";
     radio.value = pkg.id;
     radio.dataset.focusKey = `package-${pkg.id}`;
-    radio.checked = pkg.id === selectedPackageId;
+    radio.checked = pkg.id === effectiveSelectedId;
     radio.disabled = writing;
     radio.addEventListener("change", () => {
       selectedPackageId = pkg.id;
+      selectionExplicit = true;
       renderPackages();
       recalcDefaultComponents();
       renderComponents();
@@ -911,7 +1124,7 @@ function renderPackages(): void {
 
     const title = document.createElement("span");
     title.className = "package-card__label";
-    title.textContent = pkg.label;
+    title.textContent = packageLabel(pkg);
 
     const desc = document.createElement("p");
     desc.className = "package-card__desc";
@@ -920,17 +1133,16 @@ function renderPackages(): void {
     const targets = document.createElement("p");
     targets.className = "package-card__targets";
     targets.innerHTML =
-      `Base <span class="mono">${fmtVersion(pkg.targets.txMcu, pkg.targets.txRadio)}</span>` +
-      ` · Headset <span class="mono">${fmtVersion(pkg.targets.rxMcu, pkg.targets.rxRadio)}</span>`;
+      `${t("pkg.targetsBase")} <span class="mono">${fmtVersion(pkg.targets.txMcu, pkg.targets.txRadio)}</span>` +
+      ` · ${t("pkg.targetsHeadset")} <span class="mono">${fmtVersion(pkg.targets.rxMcu, pkg.targets.rxRadio)}</span>`;
 
     label.append(radio, title, desc, targets);
     if (packageDiffCount(pkg) === 0) {
       const badge = document.createElement("span");
       badge.className = "package-card__installed";
-      badge.textContent =
-        pkg.id === "online"
-          ? "✓ Seu aparelho está atualizado com este"
-          : "✓ Seu aparelho está com este pacote";
+      badge.textContent = t(
+        pkg.id === "online" ? "pkg.installedOnline" : "pkg.installed",
+      );
       label.append(badge);
     }
     packageList.append(label);
@@ -946,7 +1158,8 @@ function recalcDefaultComponents(): void {
   selectedComponents.clear();
   selectionDefaultsReady = deviceState?.connected === true;
   if (!deviceState || !deviceState.connected) return;
-  const targets = selectedPackage().targets;
+  const targets = selectedPackage()?.targets;
+  if (!targets) return;
   for (const def of visibleComponents()) {
     const current = def.current(deviceState);
     const target = def.target(targets);
@@ -958,7 +1171,8 @@ function recalcDefaultComponents(): void {
 
 function addNewlyAvailableHeadsetComponents(): void {
   if (!deviceState?.connected || headsetWriteBlocked()) return;
-  const targets = selectedPackage().targets;
+  const targets = selectedPackage()?.targets;
+  if (!targets) return;
   for (const def of COMPONENTS) {
     if (!isHeadsetComponent(def.id)) continue;
     const current = def.current(deviceState);
@@ -973,7 +1187,12 @@ function renderComponents(): void {
   const focusKey = focusedInputKey(componentList);
   pruneBlockedHeadsetSelection();
   componentList.innerHTML = "";
-  const targets = selectedPackage().targets;
+  const targets = selectedPackage()?.targets ?? null;
+  if (!targets) {
+    componentsCard.hidden = true;
+    componentsNote.hidden = true;
+    return;
+  }
   const visible = visibleComponents();
   const anyDiffers = visible.some((def) => {
     const current = deviceState ? def.current(deviceState) : null;
@@ -985,7 +1204,7 @@ function renderComponents(): void {
   componentsCard.hidden = !anyDiffers;
   componentsNote.hidden = !headsetWriteBlocked();
   componentsNote.textContent = headsetWriteBlocked()
-    ? "Headset desconectado: só os componentes da base aparecem. Ligue o headset ou encaixe na base para atualizar o headset."
+    ? t("comp.headsetDisconnectedNote")
     : "";
   for (const def of visible) {
     const current = deviceState ? def.current(deviceState) : null;
@@ -1009,7 +1228,7 @@ function renderComponents(): void {
 
     const name = document.createElement("span");
     name.className = "component-row__name";
-    name.textContent = def.name;
+    name.textContent = componentName(def);
     const code = document.createElement("span");
     code.className = "component-row__code mono";
     code.textContent = ` ${def.code}`;
@@ -1019,15 +1238,15 @@ function renderComponents(): void {
     versions.className = "component-row__versions";
     if (same) selectedComponents.delete(def.id);
     versions.innerHTML = same
-      ? `<span class="mono">${fmtNumber(current)}</span> <span class="updated">(atualizado)</span>`
-      : `atual <span class="mono">${fmtNumber(current)}</span>` +
-        ` → alvo <span class="mono">${fmtNumber(target)}</span>`;
+      ? `<span class="mono">${fmtNumber(current)}</span> <span class="updated">${t("comp.updated")}</span>`
+      : `${t("comp.current")} <span class="mono">${fmtNumber(current)}</span>` +
+        ` → ${t("comp.target")} <span class="mono">${fmtNumber(target)}</span>`;
 
     row.append(checkbox, name);
     if (differs) {
       const tag = document.createElement("span");
       tag.className = "tag tag--diff";
-      tag.textContent = "difere do alvo";
+      tag.textContent = t("comp.differsTag");
       row.append(tag);
     }
     row.append(versions);
@@ -1039,26 +1258,27 @@ function renderComponents(): void {
 function renderWriteSummary(): void {
   const pkg = selectedPackage();
   pruneBlockedHeadsetSelection();
-  const writable = visibleComponents().filter((c) => {
-    if (!selectedComponents.has(c.id)) return false;
-    const current = deviceState ? c.current(deviceState) : null;
-    const target = c.target(pkg.targets);
-    return target !== null && current !== target;
-  });
-  const names = writable.map((c) => c.name);
+  const writable = pkg
+    ? visibleComponents().filter((c) => {
+        if (!selectedComponents.has(c.id)) return false;
+        const current = deviceState ? c.current(deviceState) : null;
+        const target = c.target(pkg.targets);
+        return target !== null && current !== target;
+      })
+    : [];
+  const names = writable.map((c) => componentName(c));
   writeCard.hidden = names.length === 0;
   if (previewMode) {
-    writeSummary.textContent =
-      "Modo preview: a gravação só funciona no aplicativo compilado.";
+    writeSummary.textContent = t("write.summaryPreview");
   } else if (!deviceState?.connected) {
-    writeSummary.textContent =
-      "Aparelho não conectado. Conecte a base, encaixe o headset e clique em “Atualizar”.";
+    writeSummary.textContent = t("write.summaryNotConnected");
   } else if (names.length === 0) {
-    writeSummary.textContent =
-      "Nenhum componente marcado para gravar.";
+    writeSummary.textContent = t("write.summaryNone");
   } else {
-    writeSummary.textContent =
-      `Pacote ${pkg.label} · ${names.length} componente(s): ${names.join(", ")}.`;
+    writeSummary.textContent = tp("write.summary", names.length, {
+      label: pkg ? packageLabel(pkg) : "",
+      names: names.join(", "),
+    });
   }
   btnWrite.disabled =
     writing || previewMode || !deviceState?.connected ||
@@ -1074,9 +1294,9 @@ function setWritingUi(active: boolean): void {
   btnStop.hidden = !active;
   navWriting.hidden = !active;
   for (const item of navItems) item.disabled = active;
-  if (active) { showSection("registro"); sideDot.className = "dot is-busy"; sideStatusText.textContent = "Gravando firmware…"; }
+  if (active) { showSection("registro"); sideDot.className = "dot is-busy"; sideStatusText.textContent = t("side.writing"); }
   btnStop.disabled = false;
-  btnStop.textContent = "Parar com segurança";
+  btnStop.textContent = t("log.stop");
   renderPackages();
   renderComponents();
   renderWriteSummary();
@@ -1169,7 +1389,7 @@ async function readFullState(manual: boolean): Promise<void> {
   // "Verificando" só na abertura e no clique: reler ao entrar na tela
   // não pode piscar o selo a cada navegação.
   const showBusy = manual || deviceState === null;
-  if (showBusy) setStatus("Verificando", "busy");
+  if (showBusy) setStatus("pill.checking", "busy");
   // Assinatura sem bateria: carga mudando não reseta seleções.
   const relevant = (d: DeviceState | null) =>
     d &&
@@ -1187,28 +1407,27 @@ async function readFullState(manual: boolean): Promise<void> {
     pollFailures = 0;
     headsetFailures = 0;
     if (state.connected) {
-      setStatus("Aparelho conectado", "ok");
+      setStatus("pill.connected", "ok");
       stateHint.hidden = true;
     } else {
-      setStatus(
-        state.error
-          ? `Aparelho não encontrado: ${state.error}`
-          : "Aparelho não encontrado.",
-        "error",
-      );
+      if (state.error) {
+        setStatus("pill.notFoundDetail", "error", {
+          detail: { backendError: state.error },
+        });
+      } else {
+        setStatus("pill.notFound", "error");
+      }
       stateHint.hidden = false;
-      stateHint.textContent =
-        "Confira: base ligada no USB, chave da base em PC, headset encaixado e ligado, " +
-        "e o ASTRO Command Center fechado. Esta tela confere de novo a cada segundo.";
+      stateHint.textContent = t("state.hintCheck");
     }
   } catch (err) {
     // Fora do Tauri (navegador) o invoke falha: entra em modo preview.
     if (!manual && deviceState === null) {
       previewMode = true;
       previewBanner.hidden = false;
-      setStatus("Sem acesso ao aparelho neste ambiente (modo preview).", "");
+      setStatus("pill.previewAccess", "");
     } else {
-      setStatus(`Falha ao ler o aparelho: ${errorText(err)}`, "error");
+      setStatus("pill.readFailed", "error", { detail: { backendError: err } });
     }
   } finally {
     renderState();
@@ -1301,7 +1520,7 @@ async function readLiveState(): Promise<void> {
   const changed = JSON.stringify(merged) !== JSON.stringify(prev);
   deviceState = merged;
   if (changed) {
-    if (!prev.connected) setStatus("Aparelho conectado", "ok");
+    if (!prev.connected) setStatus("pill.connected", "ok");
     stateHint.hidden = true;
     renderState();
     // Pacotes/componentes só dependem de conexão/modelo/rádio/presença.
@@ -1356,18 +1575,17 @@ function registerPollFailure(live: LiveState | null): void {
     headsetDocked: null,
     headsetOn: null,
     interfaceInfo: live?.interfaceInfo ?? null,
-    error: live?.error ?? "falha ao ler o aparelho",
+    error: live?.error ?? null,
   };
-  setStatus(
-    live?.error
-      ? `Aparelho não encontrado: ${live.error}`
-      : "Aparelho não encontrado.",
-    "error",
-  );
+  if (live?.error) {
+    setStatus("pill.notFoundDetail", "error", {
+      detail: { backendError: live.error },
+    });
+  } else {
+    setStatus("pill.notFound", "error");
+  }
   stateHint.hidden = false;
-  stateHint.textContent =
-    "Confira: base ligada no USB, chave da base em PC, headset encaixado e ligado, " +
-    "e o ASTRO Command Center fechado. Esta tela confere de novo a cada segundo.";
+  stateHint.textContent = t("state.hintCheck");
   renderState();
   renderPackages();
   renderComponents();
@@ -1377,45 +1595,126 @@ function registerPollFailure(live: LiveState | null): void {
 async function loadPackages(): Promise<void> {
   try {
     const list = await invoke<FirmwarePackage[]>("list_packages");
-    if (Array.isArray(list) && list.length > 0) {
-      const kept = packages.filter((p) => p.id === "custom" || p.id === "online");
-      packages = orderPackages([
-        ...list,
-        ...kept,
-      ]);
-      if (!packages.some((p) => p.id === selectedPackageId)) {
-        selectedPackageId = packages.find((p) => p.id === "online")?.id ?? packages[0].id;
+    if (Array.isArray(list)) {
+      // Contrato: "acc" só vem se o arquivo do ACC clássico existir
+      // neste computador e validar. Id desconhecido nunca é oferecido.
+      const local = list.filter(
+        (pkg) => pkg.id === "acc" || pkg.id === "online" || pkg.id === "custom",
+      );
+      const byId = new Map<PackageId, FirmwarePackage>();
+      for (const pkg of packages) {
+        if (pkg.id === "custom" || pkg.id === "online") byId.set(pkg.id, pkg);
+      }
+      for (const pkg of local) byId.set(pkg.id, pkg);
+      // Sem ACC na resposta, o pacote some da lista (nunca fantasma).
+      if (!local.some((pkg) => pkg.id === "acc")) byId.delete("acc");
+      packages = orderPackages([...byId.values()]);
+      if (
+        packages.length > 0 &&
+        !packages.some((pkg) => pkg.id === selectedPackageId)
+      ) {
+        selectedPackageId =
+          packages.find((pkg) => pkg.id === "online")?.id ?? packages[0].id;
       }
     }
   } catch {
-    // Preview: mantém o catálogo local (sem dados reais do aparelho).
+    // Preview: nenhum pacote é oferecido sem o backend.
   }
   renderPackages();
   renderComponents();
   renderWriteSummary();
+  renderRecovery();
+  refreshOnlineRemaining();
 }
 
+// Status do pacote online guardado como descritor: na troca de idioma,
+// a hora é reformatada com o locale ativo.
+let onlineStatusMsg: Msg & { checkedAt?: number } = {
+  key: "update.onlineSearching",
+};
 
-async function fetchLatestFirmware(): Promise<void> {
+function renderOnlineStatus(): void {
+  const { checkedAt, ...msg } = onlineStatusMsg;
+  const params: Record<string, MsgParam> = { ...msg.params };
+  if (checkedAt !== undefined) {
+    params.time = new Date(checkedAt).toLocaleTimeString(getLocale(), {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+  onlineStatus.textContent = renderMsg({ key: msg.key, params });
+}
+
+function setOnlineStatus(msg: Msg & { checkedAt?: number }): void {
+  onlineStatusMsg = msg;
+  renderOnlineStatus();
+}
+
+// O que resta sem o online depende do ACC estar instalado; se ele
+// aparecer depois (Tentar de novo), o aviso acompanha.
+function onlineRemainingKey(model: string): MessageKey {
+  if (previewMode) return "online.remainingPreview";
+  if (model === "europa") return "online.remainingEuropa";
+  return accPackagePresent()
+    ? "online.remainingMimasAcc"
+    : "online.remainingMimasNoAcc";
+}
+
+function refreshOnlineRemaining(): void {
+  if (onlineFetchState !== "offline") return;
+  if (!onlineStatusMsg.params?.remaining) return;
+  onlineStatusMsg = {
+    ...onlineStatusMsg,
+    params: {
+      ...onlineStatusMsg.params,
+      remaining: {
+        key: onlineRemainingKey(deviceState?.model ?? "mimas"),
+      },
+    },
+  };
+  renderOnlineStatus();
+}
+
+let fetchInFlight: Promise<void> | null = null;
+
+function fetchLatestFirmware(): Promise<void> {
+  if (fetchInFlight) return fetchInFlight;
+  fetchInFlight = fetchLatestFirmwareOnce().finally(() => {
+    fetchInFlight = null;
+  });
+  return fetchInFlight;
+}
+
+async function fetchLatestFirmwareOnce(): Promise<void> {
   const model = deviceState?.model ?? "mimas";
   onlineFetchState = "loading";
   renderPackageSituation();
-  onlineStatus.textContent = "Buscando o firmware atual no servidor da Astro…";
+  setOnlineStatus({ key: "update.onlineSearching" });
   try {
     const pkg = await invoke<FirmwarePackage>("fetch_latest_firmware", { model });
     onlineFetchState = "ready";
     packages = orderPackages([...packages.filter((p) => p.id !== "online"), pkg]);
-    // Com rádio em 0, não trocar pacote/seleção já preparados p/ recuperação.
+    // Com rádio em 0, a seleção é a fonte da recuperação (ACC quando
+    // presente, senão este online); sem rádio em 0, o Atual vira o
+    // padrão só se o usuário ainda não escolheu um pacote.
     const recoveryActive = zeroRadioComponents(deviceState).length > 0;
-    if (!recoveryActive) selectedPackageId = "online";
-    const hora = new Date().toLocaleTimeString("pt-BR", {
-      hour: "2-digit",
-      minute: "2-digit",
+    if (recoveryActive) {
+      const source = recoveryPackageId();
+      if (source) {
+        selectedPackageId = source;
+        selectionExplicit = true;
+      }
+    } else if (!selectionExplicit) {
+      selectedPackageId = "online";
+    }
+    setOnlineStatus({
+      key: "online.checkedAt",
+      checkedAt: Date.now(),
+      params: {
+        base: fmtVersion(pkg.targets.txMcu, pkg.targets.txRadio),
+        headset: fmtVersion(pkg.targets.rxMcu, pkg.targets.rxRadio),
+      },
     });
-    onlineStatus.textContent =
-      `Firmware atual conferido às ${hora} em update.astrogaming.com — ` +
-      `base ${fmtVersion(pkg.targets.txMcu, pkg.targets.txRadio)}, ` +
-      `headset ${fmtVersion(pkg.targets.rxMcu, pkg.targets.rxRadio)}.`;
     renderPackages();
     if (recoveryActive) prepareRecoverySelection();
     else {
@@ -1427,13 +1726,22 @@ async function fetchLatestFirmware(): Promise<void> {
   } catch (err) {
     onlineFetchState = "offline";
     renderPackageSituation();
-    const restam =
-      model === "europa"
-        ? "Resta um arquivo .afw Europa próprio."
-        : "Restam o pacote 2019 e um arquivo .afw próprio.";
-    onlineStatus.textContent = previewMode
-      ? `Modo preview: o firmware atual não pôde ser conferido aqui. ${restam}`
-      : `Sem conexão com o servidor da Astro (${errorText(err)}): o firmware atual não pôde ser conferido. ${restam}`;
+    renderPackages();
+    const remainingKey = onlineRemainingKey(model);
+    setOnlineStatus(
+      previewMode
+        ? {
+            key: "online.previewCannot",
+            params: { remaining: { key: remainingKey } },
+          }
+        : {
+            key: "online.noConnection",
+            params: {
+              detail: { backendError: err },
+              remaining: { key: remainingKey },
+            },
+          },
+    );
     renderRecovery();
   }
 }
@@ -1442,8 +1750,20 @@ async function fetchLatestFirmware(): Promise<void> {
 // Arquivo .afw próprio
 // ---------------------------------------------------------------------------
 
+let afwErrorMsg: Msg | null = null;
+
+function renderAfwError(): void {
+  afwError.hidden = afwErrorMsg === null;
+  afwError.textContent = afwErrorMsg ? renderMsg(afwErrorMsg) : "";
+}
+
+function setAfwError(msg: Msg | null): void {
+  afwErrorMsg = msg;
+  renderAfwError();
+}
+
 async function handleAfwFile(file: File): Promise<void> {
-  afwError.hidden = true;
+  setAfwError(null);
   try {
     const buffer = await file.arrayBuffer();
     const bytes = Array.from(new Uint8Array(buffer));
@@ -1452,24 +1772,30 @@ async function handleAfwFile(file: File): Promise<void> {
       filename: file.name,
     });
     if (deviceState?.model && pkg.model !== deviceState.model) {
-      afwError.hidden = false;
-      afwError.textContent =
-        `Este .afw é do modelo ${pkg.model === "europa" ? "Gen 3 (Europa)" : "Gen 4 (Mimas)"}, ` +
-        `mas o aparelho conectado é ${deviceState.model === "europa" ? "Gen 3 (Europa)" : "Gen 4 (Mimas)"}. ` +
-        "Pacote de outro modelo não é oferecido nem gravado.";
+      setAfwError({
+        key: "afw.modelMismatch",
+        params: {
+          fileModel: { key: pkg.model === "europa" ? "model.gen3" : "model.gen4" },
+          deviceModel: {
+            key: deviceState.model === "europa" ? "model.gen3" : "model.gen4",
+          },
+        },
+      });
       return;
     }
     packages = orderPackages([...packages.filter((p) => p.id !== "custom"), pkg]);
     selectedPackageId = "custom";
+    selectionExplicit = true;
     renderPackages();
     recalcDefaultComponents();
     renderComponents();
     renderWriteSummary();
   } catch (err) {
-    afwError.hidden = false;
-    afwError.textContent = previewMode
-      ? "No modo preview não dá para conferir o arquivo. Abra o aplicativo compilado."
-      : `Não consegui ler esse .afw: ${errorText(err)}`;
+    setAfwError(
+      previewMode
+        ? { key: "afw.previewCannot" }
+        : { key: "afw.readFailed", params: { detail: { backendError: err } } },
+    );
   }
 }
 
@@ -1482,9 +1808,14 @@ const progressRows = new Map<ComponentId, {
   bar: HTMLDivElement;
   detail: HTMLSpanElement;
   row: HTMLDivElement;
+  nameEl: HTMLSpanElement;
+  waiting: boolean;
 }>();
 
+let progressComponents: ComponentId[] = [];
+
 function buildProgressRows(components: ComponentId[]): void {
+  progressComponents = components;
   progressRows.clear();
   progressList.innerHTML = "";
   for (const id of components) {
@@ -1495,15 +1826,15 @@ function buildProgressRows(components: ComponentId[]): void {
     head.className = "progress-row__head";
     const name = document.createElement("span");
     name.className = "progress-row__name";
-    name.textContent = `${def.name} (${def.code})`;
+    name.textContent = `${componentName(def)} (${def.code})`;
     const detail = document.createElement("span");
     detail.className = "progress-row__detail mono";
-    detail.textContent = "aguardando…";
+    detail.textContent = t("log.waiting");
     head.append(name, detail);
     const bar = document.createElement("div");
     bar.className = "progress-bar";
     bar.setAttribute("role", "progressbar");
-    bar.setAttribute("aria-label", `Progresso de ${def.name}`);
+    bar.setAttribute("aria-label", t("log.progressAria", { name: componentName(def) }));
     bar.setAttribute("aria-valuemin", "0");
     bar.setAttribute("aria-valuemax", "100");
     bar.setAttribute("aria-valuenow", "0");
@@ -1512,7 +1843,21 @@ function buildProgressRows(components: ComponentId[]): void {
     bar.append(fill);
     row.append(head, bar);
     progressList.append(row);
-    progressRows.set(id, { fill, bar, detail, row });
+    progressRows.set(id, { fill, bar, detail, row, nameEl: name, waiting: true });
+  }
+}
+
+function renderProgressLabels(): void {
+  for (const id of progressComponents) {
+    const entry = progressRows.get(id);
+    if (!entry) continue;
+    const def = componentDef(id);
+    entry.nameEl.textContent = `${componentName(def)} (${def.code})`;
+    entry.bar.setAttribute(
+      "aria-label",
+      t("log.progressAria", { name: componentName(def) }),
+    );
+    if (entry.waiting) entry.detail.textContent = t("log.waiting");
   }
 }
 
@@ -1543,11 +1888,14 @@ async function registerWriteEvents(): Promise<void> {
       const percent = Math.max(0, Math.min(100, p.percent));
       entry.fill.style.width = `${percent}%`;
       entry.bar.setAttribute("aria-valuenow", String(Math.round(percent)));
+      entry.waiting = false;
       const chunks =
-        p.chunks > 0 ? ` · bloco ${p.chunk}/${p.chunks}` : "";
+        p.chunks > 0
+          ? ` · ${t("log.chunk", { chunk: p.chunk, chunks: p.chunks })}`
+          : "";
       entry.detail.textContent =
-        `${percent.toFixed(0)}%${chunks}${p.stage ? ` · ${p.stage}` : ""}` +
-        (p.message ? ` · ${p.message}` : "");
+        `${percent.toFixed(0)}%${chunks}${p.stage ? ` · ${stageText(p.stage)}` : ""}` +
+        (p.message ? ` · ${p.message.startsWith("err:") ? errorText(p.message) : p.message}` : "");
       if (percent >= 100) entry.row.classList.add("is-done");
     });
     await listen<{ line: string }>("write-log", (event) => {
@@ -1560,30 +1908,50 @@ async function registerWriteEvents(): Promise<void> {
   }
 }
 
+type ResultState =
+  | { kind: "finished"; finished: WriteFinished }
+  | { kind: "startError"; error: unknown }
+  | null;
+
+let resultState: ResultState = null;
+
+function renderResult(): void {
+  if (!resultState) {
+    resultEl.hidden = true;
+    return;
+  }
+  const success =
+    resultState.kind === "finished" && resultState.finished.success;
+  resultEl.hidden = false;
+  resultEl.className = `result ${success ? "result--ok" : "result--error"}`;
+  resultEl.innerHTML = "";
+  const title = document.createElement("p");
+  title.className = "result__title";
+  title.textContent =
+    resultState.kind === "startError"
+      ? t("result.startFailed")
+      : t(success ? "result.done" : "result.notDone");
+  const message = document.createElement("p");
+  // Mensagem do backend pode vir como err:<codigo> ou texto pronto.
+  message.textContent =
+    resultState.kind === "startError"
+      ? errorText(resultState.error)
+      : finishedMessage(resultState.finished.message);
+  resultEl.append(title, message);
+  if (resultState.kind === "finished" && !success) {
+    const reset = document.createElement("p");
+    reset.innerHTML = t("result.hardReset");
+    resultEl.append(reset);
+  }
+}
+
 async function handleFinished(finished: WriteFinished): Promise<void> {
   stopRequested = false;
   setWritingUi(false);
 
-  resultEl.hidden = false;
-  resultEl.className = `result ${finished.success ? "result--ok" : "result--error"}`;
-  resultEl.innerHTML = "";
-  const title = document.createElement("p");
-  title.className = "result__title";
-  title.textContent = finished.success
-    ? "Gravação concluída"
-    : "Gravação não concluída";
-  const message = document.createElement("p");
-  message.textContent = finished.message;
-  resultEl.append(title, message);
-
+  resultState = { kind: "finished", finished };
+  renderResult();
   if (!finished.success) {
-    const reset = document.createElement("p");
-    reset.innerHTML =
-      "Se o headset não responder ou não for detectado, faça o <strong>hard reset</strong>: " +
-      "tire o headset da base e segure os botões <strong>Game + Dolby por 30 segundos</strong>. " +
-      "Depois encaixe de novo na base, clique em “Atualizar” e, se o rádio continuar em 0, " +
-      "repita a gravação só do rádio do headset (RX_RADIO).";
-    resultEl.append(reset);
     for (const entry of progressRows.values()) {
       if (!entry.row.classList.contains("is-done")) {
         entry.row.classList.add("is-failed");
@@ -1601,13 +1969,16 @@ async function handleFinished(finished: WriteFinished): Promise<void> {
 }
 
 async function startWrite(): Promise<void> {
+  const pkg = selectedPackage();
+  if (!pkg) return;
   pruneBlockedHeadsetSelection();
   const components = visibleComponents()
     .filter((c) => selectedComponents.has(c.id))
     .map((c) => c.id);
   if (components.length === 0) return;
 
-  resultEl.hidden = true;
+  resultState = null;
+  renderResult();
   logEmpty.hidden = true;
   progressArea.hidden = false;
   logEl.textContent = "";
@@ -1618,57 +1989,71 @@ async function startWrite(): Promise<void> {
   // (o backend também serializa o acesso HID).
   if (stateReadInFlight) await stateReadInFlight;
   appendLog(
-    `Iniciando gravação do pacote ${selectedPackage().label}: ${components.join(", ")}.`,
+    t("log.startLine", {
+      label: packageLabel(pkg),
+      components: components.join(", "),
+    }),
   );
 
   try {
     await invoke("start_write", {
       request: {
-        packageId: selectedPackage().id,
+        packageId: pkg.id,
         components,
         europaAcknowledged: isEuropa() && europaAcknowledged,
+        // Palavra digitada no idioma ativo (GRAVAR/WRITE); o backend
+        // valida a palavra do locale enviado.
+        confirmationWord: confirmationWord(),
+        locale: getLocale(),
       },
     });
     // O fim chega pelo evento write-finished.
   } catch (err) {
     setWritingUi(false);
-    resultEl.hidden = false;
-    resultEl.className = "result result--error";
-    resultEl.innerHTML = "";
-    const title = document.createElement("p");
-    title.className = "result__title";
-    title.textContent = "Não consegui iniciar a gravação";
-    const message = document.createElement("p");
-    message.textContent = errorText(err);
-    resultEl.append(title, message);
-    appendLog(`Erro ao iniciar: ${errorText(err)}`);
+    resultState = { kind: "startError", error: err };
+    renderResult();
+    appendLog(t("log.startErrorLine", { detail: errorText(err) }));
   }
 }
 
 // ---------------------------------------------------------------------------
-// Confirmação explícita (digitar GRAVAR)
+// Confirmação explícita (digitar GRAVAR/WRITE)
 // ---------------------------------------------------------------------------
 
-function openConfirmation(): void {
-  stopStatePoll();
+function buildConfirmationBody(): void {
   const pkg = selectedPackage();
+  if (!pkg) {
+    modalBody.innerHTML = "";
+    return;
+  }
   pruneBlockedHeadsetSelection();
   const items = visibleComponents()
     .filter((c) => selectedComponents.has(c.id))
     .map((c) => {
       const current = deviceState ? c.current(deviceState) : null;
       const target = c.target(pkg.targets);
-      return `<li><strong>${c.name}</strong> (${c.code}): ` +
+      return `<li><strong>${componentName(c)}</strong> (${c.code}): ` +
         `<span class="mono">${fmtNumber(current)} → ${fmtNumber(target)}</span></li>`;
     })
     .join("");
   modalBody.innerHTML =
-    `<p>Você vai gravar o pacote <strong>${pkg.label}</strong> ` +
-    `(base <span class="mono">${fmtVersion(pkg.targets.txMcu, pkg.targets.txRadio)}</span>, ` +
-    `headset <span class="mono">${fmtVersion(pkg.targets.rxMcu, pkg.targets.rxRadio)}</span>) ` +
-    `nos componentes:</p><ul>${items}</ul>`;
+    `<p>${t("modal.body", {
+      label: escapeHtml(packageLabel(pkg)),
+      base: fmtVersion(pkg.targets.txMcu, pkg.targets.txRadio),
+      headset: fmtVersion(pkg.targets.rxMcu, pkg.targets.rxRadio),
+    })}</p><ul>${items}</ul>`;
+}
+
+function validateConfirm(): void {
+  btnConfirm.disabled =
+    confirmInput.value.trim().toUpperCase() !== confirmationWord();
+}
+
+function openConfirmation(): void {
+  stopStatePoll();
+  buildConfirmationBody();
   confirmInput.value = "";
-  btnConfirm.disabled = true;
+  validateConfirm();
   modalBackdrop.hidden = false;
   confirmInput.focus();
 }
@@ -1681,7 +2066,7 @@ function closeConfirmation(): void {
   scheduleStatePoll();
 }
 
-// Gravação (Atualização e Recuperação): modal Europa (Gen 3) e depois GRAVAR.
+// Gravação (Atualização e Recuperação): modal Europa (Gen 3) e depois a palavra.
 function requestWriteConfirmation(opener: HTMLButtonElement): void {
   if (appUpdateState === "downloading") return;
   confirmationReturnFocus = opener;
@@ -1723,43 +2108,43 @@ function renderAppUpdate(): void {
     appUpdateState === "available" || appUpdateState === "downloading" ||
     appUpdateState === "installed";
   navUpdateDot.hidden = !pending;
-  if (pending) navSobre.setAttribute("aria-label", "Sobre — atualização do aplicativo disponível");
+  if (pending) navSobre.setAttribute("aria-label", t("nav.sobreUpdateAria"));
   else navSobre.removeAttribute("aria-label");
 
   let text: string;
   let kind = "";
   switch (appUpdateState) {
     case "checking":
-      text = "Verificando se há uma versão mais nova do aplicativo…";
+      text = t("appUpdate.checking");
       break;
     case "uptodate":
       kind = "ok";
-      text = "Você já está na versão mais recente do aplicativo.";
+      text = t("appUpdate.upToDate");
       break;
     case "available":
       kind = "available";
-      text = `Nova versão ${appVersionLabel(appUpdateInfo?.version ?? "")} disponível. ` +
-        (writing
-          ? "Instale depois que a gravação de firmware terminar."
-          : "Instale quando puder reiniciar o programa para usar a nova versão.");
+      text =
+        t("appUpdate.available", {
+          version: appVersionLabel(appUpdateInfo?.version ?? ""),
+        }) +
+        t(writing ? "appUpdate.availableWriting" : "appUpdate.availableInstall");
       break;
     case "downloading":
       kind = "available";
-      text = `Baixando e instalando a versão ${appVersionLabel(appUpdateInfo?.version ?? "")}… ` +
-        "Não feche o programa durante a instalação.";
+      text = t("appUpdate.downloading", {
+        version: appVersionLabel(appUpdateInfo?.version ?? ""),
+      });
       break;
     case "installed":
       kind = "ok";
-      text = "Atualização instalada. Feche e abra o Astro A50 Updater para usar a nova versão.";
+      text = t("appUpdate.installed");
       break;
     case "error":
       kind = "error";
-      text = appUpdateError;
+      text = appUpdateError ? renderMsg(appUpdateError) : "";
       break;
     default:
-      text = writing
-        ? "A verificação fica disponível depois que a gravação de firmware terminar."
-        : "Verifique se há uma versão mais nova do Astro A50 Updater.";
+      text = t(writing ? "appUpdate.idleWriting" : "appUpdate.initial");
   }
   appUpdateStatus.textContent = text;
   appUpdateStatus.className =
@@ -1768,17 +2153,23 @@ function renderAppUpdate(): void {
   const notes = appUpdateInfo?.body?.trim() ?? "";
   appUpdateNotes.hidden = !(notes && appUpdateState === "available");
   if (!appUpdateNotes.hidden) appUpdateNotes.textContent = notes;
+  // Link para as notas na íntegra só com truncamento real (medido
+  // após o layout); sem notas ou sem truncar, sem link.
+  btnAppUpdateNotesFull.hidden = true;
+  if (!appUpdateNotes.hidden) scheduleNotesTruncationCheck();
 
   appUpdateProgress.hidden = appUpdateState !== "downloading";
   btnCheckAppUpdate.disabled = busy || writing;
-  btnCheckAppUpdate.textContent =
-    appUpdateState === "checking" ? "Verificando…" : "Verificar atualização do aplicativo";
+  btnCheckAppUpdate.textContent = t(
+    appUpdateState === "checking" ? "appUpdate.checkingBtn" : "appUpdate.checkBtn",
+  );
   btnInstallAppUpdate.hidden = !(
     appUpdateInfo && (appUpdateState === "available" || appUpdateState === "error")
   );
   btnInstallAppUpdate.disabled = busy || writing;
-  btnInstallAppUpdate.textContent =
-    appUpdateState === "error" ? "Tentar instalar de novo" : "Baixar e instalar";
+  btnInstallAppUpdate.textContent = t(
+    appUpdateState === "error" ? "appUpdate.retryBtn" : "appUpdate.installBtn",
+  );
 }
 
 async function checkAppUpdate(silent: boolean): Promise<void> {
@@ -1797,8 +2188,11 @@ async function checkAppUpdate(silent: boolean): Promise<void> {
     } else {
       appUpdateState = "error";
       appUpdateError = previewMode
-        ? "A verificação de atualização só funciona no aplicativo compilado."
-        : `Não consegui verificar agora (${errorText(err)}). Confira a conexão e tente de novo.`;
+        ? { key: "appUpdate.checkPreviewOnly" }
+        : {
+            key: "appUpdate.checkFailed",
+            params: { detail: { backendError: err } },
+          };
     }
   }
   renderAppUpdate();
@@ -1810,7 +2204,7 @@ async function installAppUpdate(): Promise<void> {
   stopStatePoll();
   // Leitura em andamento termina antes do download/instalação.
   if (stateReadInFlight) await stateReadInFlight;
-  setAppUpdateProgress(null, "Preparando o download…");
+  setAppUpdateProgress(null, { key: "appUpdate.preparing" });
   renderAppUpdate();
   renderWriteSummary();
   renderRecovery();
@@ -1820,11 +2214,14 @@ async function installAppUpdate(): Promise<void> {
       appUpdateState = "installed";
     } else {
       appUpdateState = "error";
-      appUpdateError = "A instalação não foi concluída. Tente de novo; se persistir, baixe a nova versão pelo repositório.";
+      appUpdateError = { key: "appUpdate.installIncomplete" };
     }
   } catch (err) {
     appUpdateState = "error";
-    appUpdateError = `Não consegui instalar a atualização (${errorText(err)}). Tente de novo; se persistir, baixe a nova versão pelo repositório.`;
+    appUpdateError = {
+      key: "appUpdate.installFailed",
+      params: { detail: { backendError: err } },
+    };
   }
   renderAppUpdate();
   renderWriteSummary();
@@ -1832,7 +2229,26 @@ async function installAppUpdate(): Promise<void> {
   scheduleStatePoll();
 }
 
-function setAppUpdateProgress(percent: number | null, message: string): void {
+let appUpdateProgressState: {
+  percent: number | null;
+  message: Msg | string;
+} | null = null;
+
+function setAppUpdateProgress(
+  percent: number | null,
+  message: Msg | string,
+): void {
+  appUpdateProgressState = { percent, message };
+  renderAppUpdateProgress();
+}
+
+function renderAppUpdateProgress(): void {
+  if (!appUpdateProgressState) return;
+  const { percent } = appUpdateProgressState;
+  const message =
+    typeof appUpdateProgressState.message === "string"
+      ? appUpdateProgressState.message
+      : renderMsg(appUpdateProgressState.message);
   if (percent === null) {
     appUpdateFill.classList.add("is-indeterminate");
     appUpdateFill.style.width = "";
@@ -1854,10 +2270,61 @@ async function registerAppUpdateEvents(): Promise<void> {
   try {
     await listen<AppUpdateProgress>("app-update-progress", (event) => {
       if (appUpdateState !== "downloading") return;
-      setAppUpdateProgress(event.payload.percent, event.payload.message);
+      setAppUpdateProgress(event.payload.percent, appUpdateProgressMessage(event.payload.message));
     });
   } catch {
     // Preview sem Tauri: sem eventos, a tela continua utilizável.
+  }
+}
+
+// Truncamento real das notas: o clamp corta em 4 linhas (3 na janela
+// estreita); se o conteúdo passa da altura visível, oferece o link
+// para a release. Medição adiada para depois do layout e refeita ao
+// entrar no Sobre, trocar idioma ou redimensionar.
+let notesTruncationFrame = 0;
+function scheduleNotesTruncationCheck(): void {
+  cancelAnimationFrame(notesTruncationFrame);
+  notesTruncationFrame = requestAnimationFrame(() => {
+    if (appUpdateNotes.hidden || !appUpdateInfo) {
+      btnAppUpdateNotesFull.hidden = true;
+      return;
+    }
+    const truncated =
+      appUpdateNotes.scrollHeight > appUpdateNotes.clientHeight + 1;
+    btnAppUpdateNotesFull.hidden = !truncated;
+  });
+}
+window.addEventListener("resize", scheduleNotesTruncationCheck);
+
+let appRepoHintKey: "appUpdate.repoOpenFailed" | "appUpdate.notesFullFailed" =
+  "appUpdate.repoOpenFailed";
+
+async function openReleaseNotes(): Promise<void> {
+  const version = appUpdateInfo?.version;
+  if (!version) return;
+  appRepoHint.hidden = true;
+  if (!previewMode) {
+    try {
+      await invoke("open_release_notes", { version });
+      return;
+    } catch {
+      // Cai para a abertura direta abaixo.
+    }
+  }
+  // Preview: mesma URL validada (só dígitos e . - +), nunca texto livre.
+  const clean = version.trim().replace(/^[vV]/, "");
+  const opened =
+    /^[0-9][0-9A-Za-z.+-]*$/.test(clean) && !clean.includes("..")
+      ? window.open(
+          `https://github.com/wyrdwrks/astro-a50-updater/releases/tag/v${clean}`,
+          "_blank",
+          "noopener",
+        )
+      : null;
+  if (!opened) {
+    appRepoHint.hidden = false;
+    appRepoHintKey = "appUpdate.notesFullFailed";
+    appRepoHint.textContent = t(appRepoHintKey);
   }
 }
 
@@ -1879,7 +2346,8 @@ async function openRepository(): Promise<void> {
   );
   if (!opened) {
     appRepoHint.hidden = false;
-    appRepoHint.textContent = "Não consegui abrir o navegador. Acesse github.com/wyrdwrks/astro-a50-updater.";
+    appRepoHintKey = "appUpdate.repoOpenFailed";
+    appRepoHint.textContent = t(appRepoHintKey);
   }
 }
 
@@ -1901,6 +2369,7 @@ document.addEventListener("visibilitychange", () => {
 btnCheckAppUpdate.addEventListener("click", () => void checkAppUpdate(false));
 btnInstallAppUpdate.addEventListener("click", () => void installAppUpdate());
 btnRepo.addEventListener("click", () => void openRepository());
+btnAppUpdateNotesFull.addEventListener("click", () => void openReleaseNotes());
 afwInput.addEventListener("change", () => {
   const file = afwInput.files?.[0];
   if (file) void handleAfwFile(file);
@@ -1916,6 +2385,12 @@ btnRecoveryWrite.addEventListener("click", () => {
     return;
   }
   requestWriteConfirmation(btnRecoveryWrite);
+});
+
+btnRecoveryRetry.addEventListener("click", () => {
+  if (writing || previewMode) return;
+  if (zeroRadioComponents(deviceState).length === 0) return;
+  void refreshRecoverySources();
 });
 
 btnGotoRecovery.addEventListener("click", () => {
@@ -1984,9 +2459,7 @@ document.addEventListener("keydown", (event) => {
     closeConfirmation();
   }
 });
-confirmInput.addEventListener("input", () => {
-  btnConfirm.disabled = confirmInput.value.trim().toUpperCase() !== "GRAVAR";
-});
+confirmInput.addEventListener("input", validateConfirm);
 confirmInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !btnConfirm.disabled) btnConfirm.click();
 });
@@ -1999,12 +2472,12 @@ btnStop.addEventListener("click", () => {
   if (stopRequested) return;
   stopRequested = true;
   btnStop.disabled = true;
-  btnStop.textContent = "Parando no próximo ponto seguro…";
-  appendLog("Parada solicitada. Aguardando o próximo ponto seguro.");
+  btnStop.textContent = t("log.stopping");
+  appendLog(t("log.stopRequestedLine"));
   void invoke("request_stop").catch((err: unknown) => {
-    appendLog(`Falha ao pedir a parada: ${errorText(err)}`);
+    appendLog(t("log.stopFailedLine", { detail: errorText(err) }));
     btnStop.disabled = false;
-    btnStop.textContent = "Parar com segurança";
+    btnStop.textContent = t("log.stop");
     stopRequested = false;
   });
 });
@@ -2013,24 +2486,73 @@ btnCopyLog.addEventListener("click", () => {
   void navigator.clipboard
     .writeText(logEl.textContent ?? "")
     .then(() => {
-      btnCopyLog.textContent = "Registro copiado";
-      setTimeout(() => (btnCopyLog.textContent = "Copiar registro"), 2000);
+      btnCopyLog.textContent = t("log.copied");
+      setTimeout(() => (btnCopyLog.textContent = t("log.copy")), 2000);
     })
     .catch(() => {
-      btnCopyLog.textContent = "Não consegui copiar";
-      setTimeout(() => (btnCopyLog.textContent = "Copiar registro"), 2000);
+      btnCopyLog.textContent = t("log.copyFailed");
+      setTimeout(() => (btnCopyLog.textContent = t("log.copy")), 2000);
     });
 });
+
+// ---------------------------------------------------------------------------
+// Idioma: troca reflete na hora em tudo, sem perder pacote/seleções/
+// estado e sem reiniciar o polling (só re-renderiza).
+// ---------------------------------------------------------------------------
+
+function applyLocale(): void {
+  applyStaticI18n();
+  for (const btn of langButtons) {
+    btn.setAttribute(
+      "aria-pressed",
+      String(btn.dataset.locale === getLocale()),
+    );
+  }
+  btnCollapse.setAttribute(
+    "aria-label",
+    t(
+      appEl.classList.contains("is-collapsed")
+        ? "collapse.expand"
+        : "collapse.collapse",
+    ),
+  );
+  renderState();
+  applyStatus();
+  renderPackages();
+  renderComponents();
+  renderWriteSummary();
+  renderRecovery();
+  renderAppUpdate();
+  renderOnlineStatus();
+  renderAfwError();
+  renderResult();
+  renderProgressLabels();
+  renderAppUpdateProgress();
+  btnStop.textContent = t(stopRequested ? "log.stopping" : "log.stop");
+  btnCopyLog.textContent = t("log.copy");
+  if (!appRepoHint.hidden) {
+    appRepoHint.textContent = t(appRepoHintKey);
+  }
+  if (!modalBackdrop.hidden) {
+    buildConfirmationBody();
+    validateConfirm();
+  }
+}
+
+for (const btn of langButtons) {
+  btn.addEventListener("click", () => {
+    const locale = btn.dataset.locale as Locale | undefined;
+    if (locale && locale !== getLocale()) setLocale(locale);
+  });
+}
+onLocaleChange(applyLocale);
 
 // ---------------------------------------------------------------------------
 // Abertura
 // ---------------------------------------------------------------------------
 
-renderPackages();
-renderComponents();
-renderWriteSummary();
-renderRecovery();
-renderAppUpdate();
+setLocale(getLocale(), false);
+applyLocale();
 const secaoInicial = new URLSearchParams(location.search).get("secao");
 if (secaoInicial && panels.some((panel) => panel.dataset.panel === secaoInicial)) {
   showSection(secaoInicial);

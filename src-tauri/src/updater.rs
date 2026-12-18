@@ -12,11 +12,18 @@
 //! draft, enquanto o texto da release é o que o mantenedor edita antes
 //! de publicar. Falha nessa busca nunca aparece na tela — cai para as
 //! notas do `latest.json` (ver `release_notes.rs`).
+//!
+//! Erros para a UI vão codificados (`err:<codigo>|<detalhe>`, ver
+//! `error_code` do a50-protocol); o progresso vai como código estável
+//! em `message` ("update-downloading", "update-installing",
+//! "update-installed-restarting") para o frontend traduzir. Log em
+//! arquivo segue em português (idioma único de diagnóstico).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use a50_protocol::UiErrorCode;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
@@ -46,6 +53,9 @@ struct AppUpdateProgress {
     /// `null` quando o servidor não informa o tamanho do download:
     /// percentual inventado seria pior que nenhum.
     percent: Option<f64>,
+    /// Código estável traduzido pelo frontend ("update-downloading",
+    /// "update-downloading|<versão>", "update-installing",
+    /// "update-installed-restarting") ou `err:<codigo>|<detalhe>`.
     message: String,
 }
 
@@ -104,7 +114,8 @@ fn fetch_release_notes(version: &str) -> Result<String, String> {
         RELEASE_NOTES_TIMEOUT,
         Some("application/vnd.github+json"),
         "api.github.com",
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     crate::release_notes::parse_release_notes(&bytes)
         .ok_or_else(|| "release sem texto aproveitável".to_string())
 }
@@ -141,10 +152,10 @@ pub async fn check_app_update(
     app: AppHandle,
     pending: State<'_, PendingUpdate>,
 ) -> Result<Option<AppUpdateInfo>, String> {
-    // Async com State exige Result (Tauri), mas erro vira `Ok(None)` de
-    // propósito: a UI checa ao abrir em silêncio — sem rede (ou sem
-    // release publicada ainda) não pode virar erro na tela. O motivo
-    // fica no log em arquivo.
+    // Erro vai codificado para a UI: quem decide o silêncio é o
+    // frontend (check automático ao abrir ignora; o manual mostra).
+    // Antes o backend engolia tudo em `Ok(None)` e o check manual
+    // offline parecia "já está na versão mais recente".
     let updater = match app.updater() {
         Ok(updater) => updater,
         Err(e) => {
@@ -152,7 +163,7 @@ pub async fn check_app_update(
                 &app,
                 &format!("check_app_update: updater indisponível: {e}"),
             );
-            return Ok(None);
+            return Err(UiErrorCode::UpdateCheckFailed.coded(&format!("updater indisponível: {e}")));
         }
     };
     match updater.check().await {
@@ -180,7 +191,7 @@ pub async fn check_app_update(
                 &app,
                 &format!("check_app_update: falha na verificação: {e}"),
             );
-            Ok(None)
+            Err(UiErrorCode::UpdateCheckFailed.coded(&e.to_string()))
         }
     }
 }
@@ -191,18 +202,16 @@ pub async fn install_app_update(
     pending: State<'_, PendingUpdate>,
 ) -> Result<bool, String> {
     if pending.installing.swap(true, Ordering::SeqCst) {
-        emit_progress(&app, None, "Já existe uma atualização em andamento.");
-        return Ok(false);
+        let message =
+            UiErrorCode::UpdateInstallFailed.coded("já existe uma atualização em andamento");
+        emit_progress(&app, None, message.clone());
+        return Err(message);
     }
     let result = install_pending(&app, &pending).await;
     pending.installing.store(false, Ordering::SeqCst);
     match result {
         Ok(()) => {
-            emit_progress(
-                &app,
-                Some(100.0),
-                "Atualização instalada. Reiniciando o aplicativo…",
-            );
+            emit_progress(&app, Some(100.0), "update-installed-restarting");
             // No Windows o instalador costuma encerrar o processo antes
             // de o download_and_install retornar; o restart cobre os
             // casos em que ele retorna.
@@ -212,8 +221,8 @@ pub async fn install_app_update(
         }
         Err(message) => {
             log(&app, &format!("install_app_update: {message}"));
-            emit_progress(&app, None, message);
-            Ok(false)
+            emit_progress(&app, None, message.clone());
+            Err(message)
         }
     }
 }
@@ -227,18 +236,19 @@ async fn install_pending(app: &AppHandle, pending: &PendingUpdate) -> Result<(),
     let update = match pending_update {
         Some(update) => update,
         None => {
-            let updater = app
-                .updater()
-                .map_err(|e| format!("updater indisponível: {e}"))?;
+            let updater = app.updater().map_err(|e| {
+                UiErrorCode::UpdateInstallFailed.coded(&format!("updater indisponível: {e}"))
+            })?;
             match updater.check().await {
                 Ok(Some(update)) => update,
                 Ok(None) => {
-                    return Err(
-                        "Nenhuma atualização disponível: você já está na versão mais recente."
-                            .into(),
-                    )
+                    return Err(UiErrorCode::NoPendingUpdate
+                        .coded("nenhuma atualização disponível: já está na versão mais recente"))
                 }
-                Err(e) => return Err(format!("Não consegui verificar atualizações: {e}")),
+                Err(e) => {
+                    return Err(UiErrorCode::UpdateCheckFailed
+                        .coded(&format!("não consegui verificar atualizações: {e}")))
+                }
             }
         }
     };
@@ -247,11 +257,7 @@ async fn install_pending(app: &AppHandle, pending: &PendingUpdate) -> Result<(),
         app,
         &format!("install_app_update: baixando a versão {}", update.version),
     );
-    emit_progress(
-        app,
-        None,
-        format!("Baixando a atualização {}…", update.version),
-    );
+    emit_progress(app, None, format!("update-downloading|{}", update.version));
 
     let app_progress = app.clone();
     let mut downloaded: u64 = 0;
@@ -268,22 +274,14 @@ async fn install_pending(app: &AppHandle, pending: &PendingUpdate) -> Result<(),
                 let bucket = percent.map(|p| p.floor() as i64).unwrap_or(-2);
                 if bucket != last_percent {
                     last_percent = bucket;
-                    let message = match percent {
-                        Some(p) => format!("Baixando a atualização… {p:.0}%"),
-                        None => "Baixando a atualização…".to_string(),
-                    };
-                    emit_progress(&app_progress, percent, message);
+                    // Percentual vai no campo próprio; a mensagem é
+                    // só o código que o frontend traduz.
+                    emit_progress(&app_progress, percent, "update-downloading");
                 }
             },
             {
                 let app_finish = app.clone();
-                move || {
-                    emit_progress(
-                        &app_finish,
-                        Some(100.0),
-                        "Download concluído. Instalando a atualização…",
-                    )
-                }
+                move || emit_progress(&app_finish, Some(100.0), "update-installing")
             },
         )
         .await;
@@ -297,16 +295,32 @@ async fn install_pending(app: &AppHandle, pending: &PendingUpdate) -> Result<(),
             if slot.is_none() {
                 *slot = Some(update);
             }
-            Err(format!("A atualização falhou: {e}"))
+            Err(UiErrorCode::UpdateInstallFailed.coded(&format!("a atualização falhou: {e}")))
         }
     }
 }
 
+/// Abre a página da release da versão detectada (notas na íntegra
+/// quando o texto trunca no Sobre). A URL é montada no Rust a partir
+/// da versão validada — a UI só passa a versão, nunca um endereço.
 #[tauri::command]
-pub fn open_repository(app: AppHandle) {
+pub fn open_release_notes(app: AppHandle, version: String) -> Result<(), String> {
+    let url = crate::release_notes::release_page_url(&version)
+        .ok_or_else(|| UiErrorCode::OpenRepoFailed.coded("versão inválida para a release"))?;
+    app.opener().open_url(url, None::<&str>).map_err(|e| {
+        log(&app, &format!("open_release_notes: {e}"));
+        UiErrorCode::OpenRepoFailed.coded(&e.to_string())
+    })
+}
+
+#[tauri::command]
+pub fn open_repository(app: AppHandle) -> Result<(), String> {
     // URL fixa no Rust: a UI não escolhe o destino, então este comando
     // não vira um abridor genérico de links.
-    if let Err(e) = app.opener().open_url(REPOSITORY_URL, None::<&str>) {
-        log(&app, &format!("open_repository: {e}"));
-    }
+    app.opener()
+        .open_url(REPOSITORY_URL, None::<&str>)
+        .map_err(|e| {
+            log(&app, &format!("open_repository: {e}"));
+            UiErrorCode::OpenRepoFailed.coded(&e.to_string())
+        })
 }

@@ -10,7 +10,6 @@ use a50_protocol::component::chunk_sizes;
 use a50_protocol::report::{HID_ERROR_SLAVE_ERROR_RESPONSE, HID_ERROR_SLAVE_TIMEOUT};
 use a50_protocol::session::{read_allowlist, write_allowlist};
 use a50_protocol::*;
-use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------- fake ---
 
@@ -332,8 +331,203 @@ fn repo_path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
 
+/// Entradas de um `.afw` sintético: bins com tamanhos exatos do
+/// modelo e conteúdo determinístico + `afw_notes.txt`. Nenhum
+/// binário Astro entra no repositório p/ testar o parse.
+fn synthetic_entries(model: Model) -> Vec<(String, Vec<u8>)> {
+    let versions = [
+        (Component::TxMcu, 35155),
+        (Component::TxRadio, 43),
+        (Component::RxMcu, 34843),
+        (Component::RxRadio, 43),
+    ];
+    let mut entries: Vec<(String, Vec<u8>)> = versions
+        .iter()
+        .enumerate()
+        .map(|(i, (component, version))| {
+            let size = component.expected_size_for(model);
+            let data: Vec<u8> = (0..size).map(|n| ((n + i * 37) % 251) as u8).collect();
+            (
+                format!(
+                    "{}_v{version}_sintetico.bin",
+                    component.bin_prefix_for(model)
+                ),
+                data,
+            )
+        })
+        .collect();
+    entries.push(("afw_notes.txt".into(), b"sintetico\n".to_vec()));
+    entries
+}
+
+/// ZIP com entradas stored e o 1º header local `AG` em vez de `PK`,
+/// como o `.afw` do ACC.
+fn build_synthetic_afw(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    use a50_protocol::afw::crc32;
+
+    let mut zip = Vec::new();
+    let mut central = Vec::new();
+    for (index, (name, data)) in entries.iter().enumerate() {
+        let offset = zip.len();
+        let crc = crc32(data);
+        zip.extend_from_slice(if index == 0 {
+            b"AG\x03\x04"
+        } else {
+            b"PK\x03\x04"
+        });
+        zip.extend_from_slice(&20u16.to_le_bytes()); // versão
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // método stored
+        zip.extend_from_slice(&0u32.to_le_bytes()); // hora/data
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra
+        zip.extend_from_slice(name.as_bytes());
+        zip.extend_from_slice(data);
+
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes()); // feita por
+        central.extend_from_slice(&20u16.to_le_bytes()); // necessária
+        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&0u16.to_le_bytes()); // método
+        central.extend_from_slice(&0u32.to_le_bytes()); // hora/data
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra
+        central.extend_from_slice(&0u16.to_le_bytes()); // comentário
+        central.extend_from_slice(&0u16.to_le_bytes()); // disco
+        central.extend_from_slice(&0u16.to_le_bytes()); // attrs internos
+        central.extend_from_slice(&0u32.to_le_bytes()); // attrs externos
+        central.extend_from_slice(&(offset as u32).to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = zip.len();
+    zip.extend_from_slice(&central);
+    zip.extend_from_slice(b"PK\x05\x06");
+    zip.extend_from_slice(&0u16.to_le_bytes()); // disco
+    zip.extend_from_slice(&0u16.to_le_bytes()); // disco do central
+    zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    zip.extend_from_slice(&(central_offset as u32).to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes()); // comentário
+    zip
+}
+
 #[test]
-fn parse_afw_dos_dois_pacotes_reais() {
+fn parse_afw_sintetico_ag_mimas() {
+    let entries = synthetic_entries(Model::Mimas);
+    let bytes = build_synthetic_afw(&entries);
+    assert_eq!(&bytes[..2], b"AG");
+    let pkg = parse_afw(
+        &bytes,
+        Some("mimas_190705151435_tm-35155_tr-43_rm-34843_rr-43.afw"),
+    )
+    .expect("parse do .afw sintético");
+    assert_eq!(pkg.model, Model::Mimas);
+    assert_eq!(
+        pkg.targets,
+        Targets {
+            tx_mcu: 35155,
+            tx_radio: 43,
+            rx_mcu: 34843,
+            rx_radio: 43,
+        }
+    );
+    pkg.bins.validate_sizes().unwrap();
+    assert_eq!(pkg.notes.as_deref(), Some("sintetico\n"));
+    // Bins extraídos == os sintéticos que entraram.
+    for (component, entry) in WRITE_ORDER.iter().zip(&entries) {
+        assert_eq!(pkg.bins.get(*component), &entry.1[..], "{}", entry.0);
+    }
+}
+
+#[test]
+fn parse_afw_sintetico_europa_detecta_modelo() {
+    let bytes = build_synthetic_afw(&synthetic_entries(Model::Europa));
+    let pkg = parse_afw(&bytes, None).expect("parse Europa sintético");
+    assert_eq!(pkg.model, Model::Europa);
+    pkg.bins.validate_sizes_for(Model::Europa).unwrap();
+}
+
+#[test]
+fn parse_afw_rejeita_lixo_versao_crc_e_estrutura() {
+    assert!(parse_afw(b"nao e um afw", None).is_err());
+    assert!(parse_afw(&[], None).is_err());
+
+    let entries = synthetic_entries(Model::Mimas);
+    let bytes = build_synthetic_afw(&entries);
+
+    // Versão do nome do pacote divergindo dos bins.
+    let err = parse_afw(&bytes, Some("mimas_x_tm-99999_tr-43_rm-34843_rr-43.afw")).unwrap_err();
+    assert!(matches!(
+        err,
+        AfwError::VersionMismatch {
+            component: Component::TxMcu,
+            ..
+        }
+    ));
+    // Forma merged dos rádios no nome é aceita.
+    assert!(parse_afw(
+        &bytes,
+        Some("merged_mimas_000000000000_tm-35155_rm-34843_tr-0,0,43_rr-0,0,43.afw")
+    )
+    .is_ok());
+
+    // Byte virado dentro de um bin stored: CRC32 não bate.
+    let mut corrupt = bytes.clone();
+    let pos = corrupt.len() / 2;
+    corrupt[pos] ^= 0xFF;
+    assert!(matches!(
+        parse_afw(&corrupt, None),
+        Err(AfwError::CorruptZip(_))
+    ));
+
+    // Sem um dos bins.
+    let missing: Vec<_> = entries
+        .iter()
+        .filter(|(name, _)| !name.starts_with("avnerarx"))
+        .cloned()
+        .collect();
+    assert!(matches!(
+        parse_afw(&build_synthetic_afw(&missing), None),
+        Err(AfwError::MissingBin(Component::RxRadio))
+    ));
+
+    // Entrada inesperada e bin duplicado.
+    let mut extra = entries.clone();
+    extra.push(("surpresa.bin".into(), vec![0u8; 8]));
+    assert!(matches!(
+        parse_afw(&build_synthetic_afw(&extra), None),
+        Err(AfwError::UnexpectedEntry(_))
+    ));
+    let mut duplicated = entries.clone();
+    duplicated.push(entries[0].clone());
+    assert!(matches!(
+        parse_afw(&build_synthetic_afw(&duplicated), None),
+        Err(AfwError::DuplicateBin(Component::TxMcu))
+    ));
+
+    // Tamanho errado de bin.
+    let mut wrong_size = entries.clone();
+    wrong_size[1].1.truncate(100);
+    assert!(matches!(
+        parse_afw(&build_synthetic_afw(&wrong_size), None),
+        Err(AfwError::BadSize {
+            component: Component::TxRadio,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn parse_afw_reais_fora_do_repo_se_existirem() {
+    // .afw reais (deflate) ficam fora do repositório; sem eles, pula.
+    // O sintético acima cobre o parse em qualquer máquina/CI.
     let cases = [
         (
             "../../../backup/mimas_190705151435_tm-35155_tr-43_rm-34843_rr-43.afw",
@@ -344,7 +538,6 @@ fn parse_afw_dos_dois_pacotes_reais() {
                 rx_mcu: 34843,
                 rx_radio: 43,
             },
-            "2019",
         ),
         (
             "../../../backup/mimas_220420021220_tm-40372_tr-43_rm-39964_rr-43.afw",
@@ -355,90 +548,19 @@ fn parse_afw_dos_dois_pacotes_reais() {
                 rx_mcu: 39964,
                 rx_radio: 43,
             },
-            "2022",
         ),
     ];
-    for (path, filename, targets, year) in cases {
-        // .afw reais fora do repo; sem eles, pula.
+    for (path, filename, targets) in cases {
         let Ok(bytes) = std::fs::read(repo_path(path)) else {
             continue;
         };
         assert_eq!(&bytes[..2], b"AG");
         let pkg = parse_afw(&bytes, Some(filename)).expect("parse do .afw real");
+        assert_eq!(pkg.model, Model::Mimas);
         assert_eq!(pkg.targets, targets);
         pkg.bins.validate_sizes().unwrap();
         assert!(pkg.notes.is_some(), "afw_notes.txt presente");
-
-        // Bins extraídos == embutidos em launcher/firmware/ (só o 2019).
-        if year != "2019" {
-            continue;
-        }
-        for component in WRITE_ORDER {
-            let prefix = component.spec().bin_prefix;
-            let dir = repo_path("../../firmware");
-            let file = std::fs::read_dir(&dir)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .find(|n| n.starts_with(&format!("{year}-{prefix}")))
-                .expect("bin embutido");
-            let embedded = std::fs::read(dir.join(&file)).unwrap();
-            assert_eq!(pkg.bins.get(component), &embedded[..], "{file}");
-        }
     }
-}
-
-#[test]
-fn sha256_dos_bins_embutidos_bate_com_o_manifest() {
-    // Constantes de launcher/firmware/manifest.json (conferidas em runtime).
-    let expected: [(&str, &str); 4] = [
-        (
-            "2019-avnerarx_v43_27Jun2019_r21.bin",
-            "3a7bb1ee3bb2440acf99f07dff17de42dd7123995d56e3372807f901e7e030f5",
-        ),
-        (
-            "2019-avneratx_v43_27Jun2019_r21.bin",
-            "d1fc02b51000e8cda6b731fa4e192c448284bf9863d9660d46075cb7be282e06",
-        ),
-        (
-            "2019-mimasrx_v34843_17jun2019_r551.bin",
-            "9f0f2f871f013db5b927e9aca17f36c8165efbbebf9099e01f17fb0c1d9f05d9",
-        ),
-        (
-            "2019-mimastx_v35155_5jul2019_r1370.bin",
-            "a95d94ec9ef3737cedb9e100555d2105aaa58d91c52f3c6d103bd09ae4d863bf",
-        ),
-    ];
-    for (file, want) in expected {
-        let data = std::fs::read(repo_path(&format!("../../firmware/{file}"))).unwrap();
-        let got = format!("{:x}", Sha256::digest(&data));
-        assert_eq!(got, want, "{file}");
-    }
-}
-
-#[test]
-fn parse_afw_rejeita_lixo_e_versao_divergente() {
-    assert!(parse_afw(b"nao e um afw", None).is_err());
-    assert!(parse_afw(&[], None).is_err());
-
-    let Ok(bytes) = std::fs::read(repo_path(
-        "../../../backup/mimas_190705151435_tm-35155_tr-43_rm-34843_rr-43.afw",
-    )) else {
-        return;
-    };
-    let err = parse_afw(&bytes, Some("mimas_x_tm-99999_tr-43_rm-34843_rr-43.afw")).unwrap_err();
-    assert!(matches!(
-        err,
-        AfwError::VersionMismatch {
-            component: Component::TxMcu,
-            ..
-        }
-    ));
-    assert!(parse_afw(
-        &bytes,
-        Some("merged_mimas_000000000000_tm-35155_rm-34843_tr-0,0,43_rr-0,0,43.afw")
-    )
-    .is_ok());
 }
 
 // -------------------------------------------------------------- escrita ---
@@ -468,7 +590,7 @@ fn escrita_simulada_completa_rx_radio() {
         WriteEvent::Progress { percent, stage, .. } => Some((*percent, stage.clone())),
         _ => None,
     });
-    assert_eq!(last_progress, Some((100, "concluído".to_string())));
+    assert_eq!(last_progress, Some((100, "done".to_string())));
 }
 
 #[test]

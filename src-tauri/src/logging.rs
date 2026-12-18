@@ -1,6 +1,9 @@
 //! Log em arquivo, além dos eventos `write-log` para a UI: um arquivo
 //! por execução no primeiro diretório que aceitar (logs do app, ao lado
 //! do executável, temporário), horários em UTC (sem dep. de timezone).
+//! Log e Registro ficam em português de propósito (idioma único de
+//! diagnóstico), independente do locale da UI; só os destaques de
+//! resultado/erro vão codificados para tradução (ver `error_code`).
 
 use std::fs::File;
 use std::io::Write;

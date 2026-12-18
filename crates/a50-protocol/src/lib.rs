@@ -9,6 +9,7 @@
 
 pub mod afw;
 pub mod component;
+pub mod error_code;
 pub mod model;
 pub mod report;
 pub mod session;
@@ -18,6 +19,10 @@ pub mod writer;
 
 pub use afw::{parse_afw, AfwError, Bins, FirmwarePackage, Targets};
 pub use component::{validate_write_selection, Component, ComponentSpec, WRITE_ORDER};
+pub use error_code::{
+    afw_error_code, expected_confirmation_word, transport_io_error_code, transport_open_error_code,
+    validate_confirmation, UiErrorCode,
+};
 pub use model::{Model, DETECTION_ORDER};
 pub use report::{
     build_chunk_report, build_report, build_report_with_len, chunk_len_field, from_wire,

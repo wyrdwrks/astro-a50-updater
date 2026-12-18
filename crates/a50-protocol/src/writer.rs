@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use crate::afw::Bins;
 use crate::component::{chunks, Component, WRITE_ORDER};
+use crate::error_code::UiErrorCode;
 use crate::report::{
     build_chunk_report, short_write_payload_len, ParsedResponse, HID_ERROR_SLAVE_ERROR_RESPONSE,
 };
@@ -69,6 +70,11 @@ impl Default for WriteConfig {
     }
 }
 
+/// `stage` é código estável que o frontend traduz: "preparing",
+/// "preparing-dfu", "initiate", "transfer", "finalize", "reset",
+/// "done", "stopped", "failed". `message` só vai preenchida no
+/// finalize/reset (técnica, ex.: "final 0xfa") e no failed
+/// (`err:<codigo>|<detalhe>`, ver `error_code`); log segue em pt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteEvent {
     Log(String),
@@ -86,6 +92,9 @@ pub enum WriteEvent {
 pub struct WriteOutcome {
     pub success: bool,
     pub stopped: bool,
+    /// Código estável do erro para a UI (`None` no sucesso); a
+    /// `message` completa em pt vai para o log/Registro.
+    pub error_code: Option<UiErrorCode>,
     pub message: String,
     pub completed: Vec<Component>,
     pub failed_component: Option<Component>,
@@ -93,7 +102,7 @@ pub struct WriteOutcome {
 
 enum Fail {
     Stopped,
-    Message(String),
+    Coded(UiErrorCode, String),
 }
 
 struct Writer<'a, T: Transport> {
@@ -229,11 +238,14 @@ impl<'a, T: Transport> Writer<'a, T> {
                             .session
                             .transport
                             .reconnect(self.model.pid_normal(), self.config.reconnect_timeout);
-                        Err(Fail::Message(format!(
-                            "a base não reenumerou como bootloader (PID 0x{:04X}) após o \
+                        Err(Fail::Coded(
+                            UiErrorCode::HidIo,
+                            format!(
+                                "a base não reenumerou como bootloader (PID 0x{:04X}) após o \
                              RESET_DFU: {e}. Nenhum chunk do TX_MCU foi enviado.",
-                            self.model.pid_bootloader()
-                        )))
+                                self.model.pid_bootloader()
+                            ),
+                        ))
                     }
                 }
             }
@@ -335,11 +347,14 @@ impl<'a, T: Transport> Writer<'a, T> {
                 }
             }
         }
-        Err(Fail::Message(format!(
-            "initiate do {} sem aceite após {} tentativas; nenhum chunk enviado.",
-            component.label(),
-            self.config.initiate_attempts
-        )))
+        Err(Fail::Coded(
+            UiErrorCode::WriteFailed,
+            format!(
+                "initiate do {} sem aceite após {} tentativas; nenhum chunk enviado.",
+                component.label(),
+                self.config.initiate_attempts
+            ),
+        ))
     }
 
     fn send_chunk(
@@ -409,11 +424,14 @@ impl<'a, T: Transport> Writer<'a, T> {
                 }
             }
         }
-        Err(Fail::Message(format!(
-            "chunk {}/{total} do {} não foi aceito após {attempts} tentativas",
-            index + 1,
-            component.label()
-        )))
+        Err(Fail::Coded(
+            UiErrorCode::WriteFailed,
+            format!(
+                "chunk {}/{total} do {} não foi aceito após {attempts} tentativas",
+                index + 1,
+                component.label()
+            ),
+        ))
     }
 
     /// Final + reset com retry; reset sempre tentado, mesmo se final falhar.
@@ -421,8 +439,8 @@ impl<'a, T: Transport> Writer<'a, T> {
         let spec = component.spec();
         let mut results = Vec::new();
         for (cmd, payload, label, stage) in [
-            (spec.final_cmd, FINAL_PAYLOAD, "final", "finalizando"),
-            (spec.reset, RESET_PAYLOAD, "reset", "reiniciando"),
+            (spec.final_cmd, FINAL_PAYLOAD, "final", "finalize"),
+            (spec.reset, RESET_PAYLOAD, "reset", "reset"),
         ] {
             self.progress(
                 component,
@@ -493,13 +511,16 @@ impl<'a, T: Transport> Writer<'a, T> {
         if failed.is_empty() {
             Ok(())
         } else {
-            Err(Fail::Message(format!(
-                "todos os chunks do {} foram aceitos, mas {} não foi confirmado após {} \
-                 tentativas",
-                component.label(),
-                failed.join(" e "),
-                self.config.final_reset_attempts
-            )))
+            Err(Fail::Coded(
+                UiErrorCode::VerifyFailed,
+                format!(
+                    "todos os chunks do {} foram aceitos, mas {} não foi confirmado após {} \
+                     tentativas",
+                    component.label(),
+                    failed.join(" e "),
+                    self.config.final_reset_attempts
+                ),
+            ))
         }
     }
 
@@ -518,17 +539,17 @@ impl<'a, T: Transport> Writer<'a, T> {
                 component.code()
             ));
         }
-        self.progress(component, "preparando", 0, 0, total, String::new());
+        self.progress(component, "preparing", 0, 0, total, String::new());
 
         if component.reset_dfu_cmd().is_some() {
-            self.progress(component, "preparando (DFU)", 0, 0, total, String::new());
+            self.progress(component, "preparing-dfu", 0, 0, total, String::new());
             self.reset_dfu(component)?;
         }
         if self.stop_requested() {
             return Err(Fail::Stopped);
         }
 
-        self.progress(component, "iniciando", 0, 0, total, String::new());
+        self.progress(component, "initiate", 0, 0, total, String::new());
         self.initiate(component)?;
 
         let mut sent_bytes = 0usize;
@@ -540,17 +561,20 @@ impl<'a, T: Transport> Writer<'a, T> {
             self.send_chunk(component, index, total, data)
                 .map_err(|fail| match fail {
                     Fail::Stopped => Fail::Stopped,
-                    Fail::Message(m) => Fail::Message(format!(
-                        "{m} ({sent_bytes}/{} bytes enviados). Parando; a escrita NÃO será \
+                    Fail::Coded(code, m) => Fail::Coded(
+                        code,
+                        format!(
+                            "{m} ({sent_bytes}/{} bytes enviados). Parando; a escrita NÃO será \
                      repetida automaticamente.",
-                        bin.len()
-                    )),
+                            bin.len()
+                        ),
+                    ),
                 })?;
             sent_bytes += data.len();
             let percent = (sent_bytes * 100 / bin.len()) as u8;
             self.progress(
                 component,
-                "gravando",
+                "transfer",
                 percent.min(99),
                 index + 1,
                 total,
@@ -573,7 +597,7 @@ impl<'a, T: Transport> Writer<'a, T> {
         ));
 
         self.final_and_reset(component, total)?;
-        self.progress(component, "concluído", 100, total, total, String::new());
+        self.progress(component, "done", 100, total, total, String::new());
         self.log(format!("=== {} concluído ===", component.label()));
         Ok(())
     }
@@ -594,11 +618,14 @@ impl<'a, T: Transport> Writer<'a, T> {
                     Ok(info) => self.log(format!("base de volta ao normal: {info}")),
                     Err(e) => {
                         if has_next {
-                            return Err(Fail::Message(format!(
-                                "TX_MCU gravado, mas a base não voltou ao PID normal \
-                                 (0x{:04X}): {e}. Parando antes dos próximos componentes.",
-                                self.model.pid_normal()
-                            )));
+                            return Err(Fail::Coded(
+                                UiErrorCode::WriteFailed,
+                                format!(
+                                    "TX_MCU gravado, mas a base não voltou ao PID normal \
+                                     (0x{:04X}): {e}. Parando antes dos próximos componentes.",
+                                    self.model.pid_normal()
+                                ),
+                            ));
                         }
                         self.log(format!(
                             "AVISO: a base ainda não voltou ao PID normal ({e}); confira o \
@@ -675,19 +702,25 @@ pub fn write_components<T: Transport>(
         .filter(|c| components.contains(c))
         .collect();
 
-    let fail_early = |writer: &mut Writer<'_, T>, message: String| -> WriteOutcome {
-        writer.log(format!("FALHA: {message}"));
-        WriteOutcome {
-            success: false,
-            stopped: false,
-            message,
-            completed: Vec::new(),
-            failed_component: None,
-        }
-    };
+    let fail_early =
+        |writer: &mut Writer<'_, T>, code: UiErrorCode, message: String| -> WriteOutcome {
+            writer.log(format!("FALHA: {message}"));
+            WriteOutcome {
+                success: false,
+                stopped: false,
+                error_code: Some(code),
+                message,
+                completed: Vec::new(),
+                failed_component: None,
+            }
+        };
 
     if ordered.is_empty() {
-        return fail_early(&mut writer, "nenhum componente selecionado.".into());
+        return fail_early(
+            &mut writer,
+            UiErrorCode::NoComponents,
+            "nenhum componente selecionado.".into(),
+        );
     }
     // Tamanhos e allowlist conferidos antes de enviar qualquer byte.
     for c in &ordered {
@@ -695,6 +728,7 @@ pub fn write_components<T: Transport>(
         if got != want {
             return fail_early(
                 &mut writer,
+                UiErrorCode::InvalidPackage,
                 format!(
                     "bin do {} com {got} bytes (esperado {want}); abortando sem enviar nada.",
                     c.label()
@@ -707,6 +741,7 @@ pub fn write_components<T: Transport>(
             if !writer.session.is_allowed(cmd) {
                 return fail_early(
                     &mut writer,
+                    UiErrorCode::Internal,
                     format!(
                         "comando 0x{cmd:02x} do {} fora da allowlist da sessão; abortando.",
                         c.code()
@@ -718,6 +753,7 @@ pub fn write_components<T: Transport>(
             if !writer.session.is_allowed(df) {
                 return fail_early(
                     &mut writer,
+                    UiErrorCode::Internal,
                     format!("RESET_DFU 0x{df:02x} fora da allowlist da sessão; abortando."),
                 );
             }
@@ -728,6 +764,7 @@ pub fn write_components<T: Transport>(
     {
         return fail_early(
             &mut writer,
+            UiErrorCode::DeviceBusy,
             format!(
                 "a base está em modo bootloader (PID 0x{:04X}); grave o TX_MCU ou reconecte a \
                  base antes de gravar outros componentes.",
@@ -778,16 +815,17 @@ pub fn write_components<T: Transport>(
                     }
                 );
                 writer.log(message.clone());
-                writer.progress(*component, "interrompido", 0, 0, 0, "parada segura".into());
+                writer.progress(*component, "stopped", 0, 0, 0, String::new());
                 return WriteOutcome {
                     success: false,
                     stopped: true,
+                    error_code: Some(UiErrorCode::Stopped),
                     message,
                     completed,
                     failed_component: Some(*component),
                 };
             }
-            Err(Fail::Message(message)) => {
+            Err(Fail::Coded(code, message)) => {
                 let message = format!(
                     "{message} Concluídos antes da falha: {}. {}",
                     if completed.is_empty() {
@@ -806,10 +844,11 @@ pub fn write_components<T: Transport>(
                     }
                 );
                 writer.log(format!("FALHA: {message}"));
-                writer.progress(*component, "falhou", 0, 0, 0, message.clone());
+                writer.progress(*component, "failed", 0, 0, 0, code.coded(&message));
                 return WriteOutcome {
                     success: false,
                     stopped: false,
+                    error_code: Some(code),
                     message,
                     completed,
                     failed_component: Some(*component),
@@ -830,6 +869,7 @@ pub fn write_components<T: Transport>(
     WriteOutcome {
         success: true,
         stopped: false,
+        error_code: None,
         message,
         completed,
         failed_component: None,

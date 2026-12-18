@@ -23,10 +23,16 @@ projeto: `npm run dev` (desenvolvimento) e `npm run build`
   escrita sobre o trait `Transport` (testável com transporte falso;
   `cargo test -p a50-protocol`).
 - `src-tauri` — app Tauri: comandos IPC, download e validação do
-  firmware atual do feed oficial (`update.astrogaming.com`,
-  `mimas_a50.xml` / `europa_a50.xml`), pacote de recuperação 2019
-  embutido (Gen 4), transporte HID Windows, log em arquivo e
-  atualização automática do próprio aplicativo (`src/updater.rs`).
+  firmware atual do servidor oficial da Astro
+  (`update.astrogaming.com`, `mimas_a50.xml` / `europa_a50.xml`, sem
+  cache local), leitura do pacote de recuperação do ASTRO Command
+  Center clássico instalado neste computador (Gen 4: `list_packages`
+  só retorna o id `acc` quando o arquivo da instalação existe e
+  valida, e a gravação relê o pacote de lá), transporte HID Windows,
+  log em arquivo e atualização automática do próprio aplicativo
+  (`src/updater.rs`). O projeto não distribui firmware da
+  Astro/Logitech: as fontes são o servidor oficial, o ACC instalado
+  neste computador ou um arquivo `.afw` do usuário.
 
 ## Transporte HID
 

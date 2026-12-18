@@ -10,7 +10,3 @@ description = "Protocolo HID de atualização/recuperação do Astro A50 Gen 4 e
 # (ZIP com AG no lugar de PK, entradas deflate). Sem backend C/OS.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
-[dev-dependencies]
-# Só para o teste que confere os SHA-256 dos bins em ../../firmware
-# contra o manifest. Em runtime quem confere é o src-tauri.
-sha2 = "0.10"

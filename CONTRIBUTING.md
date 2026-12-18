@@ -23,7 +23,8 @@ validado. Leia este guia antes de começar; ele é curto e evita retrabalho.
   que você esperava que acontecesse. Para bug de gravação, anexe o arquivo de
   log da execução (veja a regra de privacidade abaixo).
 - **Mudança grande?** Discuta na issue antes de escrever código. Mudanças no
-  protocolo de escrita, nos pacotes embutidos ou nas confirmações de
+  protocolo de escrita, nas fontes de firmware (servidor oficial da Astro,
+  ACC instalado neste computador, `.afw` do usuário) ou nas confirmações de
   segurança precisam de alinhamento prévio — não serão aceitas de surpresa
   num pull request.
 - **Procure antes de abrir:** talvez já exista uma issue sobre o mesmo
@@ -102,8 +103,12 @@ npm run build:web
   Rust. Nunca confie só no frontend.
 - **Commits pequenos e descritivos**, um assunto por pull request. Descreva o
   *porquê* da mudança, não só o *o quê*.
-- **Sem binários novos sem discussão:** não adicione pacotes de firmware,
-  instaladores ou outros binários ao repositório sem alinhar antes numa
+- **O projeto não distribui firmware:** nunca adicione firmware da
+  Astro/Logitech (pacote, `.afw`, `.bin` ou trecho dele) ao repositório,
+  ao instalador ou a uma release. O programa lê o firmware do servidor
+  oficial da Astro, do ASTRO Command Center instalado neste computador
+  (recuperação do Gen 4) ou de um arquivo `.afw` do usuário. Outros
+  binários (instaladores etc.) também só com alinhamento prévio numa
   issue.
 - **Documentação acompanha o código:** mudou comportamento visível, atualize
   o README (e o `src-tauri/README.md`, se for detalhe do backend) no mesmo

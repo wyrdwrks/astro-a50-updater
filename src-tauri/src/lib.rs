@@ -8,7 +8,18 @@
 //! `check_app_update`/`install_app_update` (atualização do próprio app;
 //! emite `app-update-progress`) e `open_repository` (ver `updater.rs`).
 //! Component ids: "tx_mcu", "tx_radio", "rx_mcu", "rx_radio".
-//! Package ids: "online", "2019", "custom".
+//! Package ids: "acc" (recuperação Gen 4 lida do ASTRO Command
+//! Center instalado, ver `packages.rs`; só aparece se validar),
+//! "online", "custom".
+//!
+//! Internacionalização: erro que chega à UI vai codificado
+//! (`err:<codigo>|<detalhe técnico curto>`, ver `error_code` do
+//! a50-protocol) e o frontend traduz o código; sucesso da gravação
+//! vai `ok:write-complete|<componentes>`. Log em arquivo e linhas
+//! do Registro (`write-log`) ficam em português de propósito:
+//! idioma único de diagnóstico. `stage` do progresso é código
+//! estável (preparing/preparing-dfu/initiate/transfer/finalize/
+//! reset/done/stopped/failed).
 
 mod logging;
 mod packages;
@@ -21,9 +32,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use a50_protocol::{
-    read_live, read_versions, session::read_allowlist, session::write_allowlist,
-    validate_write_selection, write_components, Component, FirmwarePackage as ProtocolPackage,
-    Model, Session, Targets, WriteConfig, WriteEvent,
+    afw_error_code, read_live, read_versions, session::read_allowlist, session::write_allowlist,
+    transport_open_error_code, validate_confirmation, validate_write_selection, write_components,
+    Component, FirmwarePackage as ProtocolPackage, Model, Session, Targets, UiErrorCode,
+    WriteConfig, WriteEvent,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -177,9 +189,17 @@ pub struct FirmwarePackageDto {
 pub struct WriteRequest {
     pub package_id: String,
     pub components: Vec<String>,
-    /// Confirmação extra do Europa (não testado), além de digitar GRAVAR.
+    /// Confirmação extra do Europa (não testado), além da palavra.
     #[serde(default)]
     pub europa_acknowledged: bool,
+    /// Palavra digitada na confirmação (GRAVAR/WRITE conforme o
+    /// locale), validada no backend. `default` é só compatibilidade
+    /// de formato: vazio nunca passa na validação.
+    #[serde(default)]
+    pub confirmation_word: String,
+    /// Locale da UI ("pt-BR", "en", …); desconhecido = en/WRITE.
+    #[serde(default)]
+    pub locale: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -246,9 +266,8 @@ fn read_state_blocking(logger: &FileLogger, device_access: &Mutex<()>) -> Device
     let transport = match HidTransport::open() {
         Ok(t) => t,
         Err(e) => {
-            let msg = format!("{e}");
-            logger.log(&format!("read_state: {msg}"));
-            return DeviceState::disconnected(msg);
+            logger.log(&format!("read_state: {e}"));
+            return DeviceState::disconnected(transport_open_error_code(&e).coded(&e.to_string()));
         }
     };
     let model = transport.model();
@@ -305,11 +324,10 @@ fn read_state_blocking(logger: &FileLogger, device_access: &Mutex<()>) -> Device
             headset_docked: None,
             headset_on: None,
             interface_info,
-            error: Some(
+            error: Some(UiErrorCode::DeviceNotFound.coded(
                 "interface HID aberta, mas o aparelho não respondeu às leituras \
-                 (base ligada? headset encaixado?)"
-                    .into(),
-            ),
+                 (base ligada? headset encaixado?)",
+            )),
         }
     }
 }
@@ -321,7 +339,11 @@ async fn read_state(app: AppHandle) -> DeviceState {
     let device_access = state.device_access.clone();
     tauri::async_runtime::spawn_blocking(move || read_state_blocking(&logger, &device_access))
         .await
-        .unwrap_or_else(|e| DeviceState::disconnected(format!("read_state falhou: {e}")))
+        .unwrap_or_else(|e| {
+            DeviceState::disconnected(
+                UiErrorCode::Internal.coded(&format!("read_state falhou: {e}")),
+            )
+        })
 }
 
 // ------------------------------------------------------- polling leve ---
@@ -380,14 +402,17 @@ fn read_live_blocking(
                     logger.log(&line);
                 }
                 LiveState::disconnected(
-                    "interface HID aberta, mas o aparelho não respondeu às leituras \
-                     (base ligada? headset encaixado?)"
-                        .into(),
+                    UiErrorCode::DeviceNotFound.coded(
+                        "interface HID aberta, mas o aparelho não respondeu às leituras \
+                         (base ligada? headset encaixado?)",
+                    ),
                     interface_info,
                 )
             }
         }
-        Err(e) => LiveState::disconnected(format!("{e}"), None),
+        Err(e) => {
+            LiveState::disconnected(transport_open_error_code(&e).coded(&e.to_string()), None)
+        }
     };
     // Uma linha por transição de estado, não uma por segundo.
     let signature = format!(
@@ -426,21 +451,47 @@ async fn read_live_state(app: AppHandle) -> LiveState {
         read_live_blocking(&logger, &device_access, &poll_log)
     })
     .await
-    .unwrap_or_else(|e| LiveState::disconnected(format!("read_live_state falhou: {e}"), None))
+    .unwrap_or_else(|e| {
+        LiveState::disconnected(
+            UiErrorCode::Internal.coded(&format!("read_live_state falhou: {e}")),
+            None,
+        )
+    })
 }
 
+/// Pacotes oferecidos sem download: só o de recuperação do ACC
+/// instalado (id "acc"), e só se o arquivo existir e validar
+/// agora. Sem ACC, lista vazia — o frontend busca o online e/ou
+/// explica o caminho manual. O label vai como o próprio id: quem
+/// traduz é o frontend, pelo id.
 #[tauri::command]
-fn list_packages() -> Vec<FirmwarePackageDto> {
-    packages::EMBEDDED
-        .iter()
-        .map(|p| FirmwarePackageDto {
-            id: p.id.to_string(),
-            label: p.label.to_string(),
-            model: Model::Mimas.id().to_string(),
-            targets: p.targets.into(),
-        })
-        .collect()
+async fn list_packages(app: AppHandle) -> Vec<FirmwarePackageDto> {
+    // IO + parse do .afw fora da thread da UI, como read_state.
+    let logger = app.state::<AppState>().logger.clone();
+    tauri::async_runtime::spawn_blocking(move || match packages::find_acc_package() {
+        Ok(acc) => {
+            for line in &acc.log_lines {
+                logger.log(line);
+            }
+            vec![FirmwarePackageDto {
+                id: packages::ACC_PACKAGE_ID.to_string(),
+                label: packages::ACC_PACKAGE_ID.to_string(),
+                model: acc.package.model.id().to_string(),
+                targets: acc.package.targets.into(),
+            }]
+        }
+        Err(e) => {
+            logger.log(&format!("list_packages: sem pacote do ACC ({e})"));
+            Vec::new()
+        }
+    })
+    .await
+    .unwrap_or_default()
 }
+
+/// Teto do .afw aceito (o real tem ~0,5 MB; o download online usa
+/// o mesmo limite): acima disso é `afw-too-large`, sem parsear.
+const MAX_AFW_BYTES: usize = packages::MAX_AFW_BYTES;
 
 #[tauri::command]
 async fn parse_afw(
@@ -448,16 +499,22 @@ async fn parse_afw(
     bytes: Vec<u8>,
     filename: String,
 ) -> Result<FirmwarePackageDto, String> {
+    if bytes.len() > MAX_AFW_BYTES {
+        return Err(UiErrorCode::AfwTooLarge.coded(&format!(
+            "{filename}: {} bytes (limite {MAX_AFW_BYTES})",
+            bytes.len()
+        )));
+    }
     let logger = state.logger.clone();
     let filename_for_parse = filename.clone();
     let parsed = tauri::async_runtime::spawn_blocking(move || {
         a50_protocol::parse_afw(&bytes, Some(&filename_for_parse))
     })
     .await
-    .map_err(|e| format!("parse_afw falhou: {e}"))?
+    .map_err(|e| UiErrorCode::Internal.coded(&format!("parse_afw falhou: {e}")))?
     .map_err(|e| {
         logger.log(&format!("parse_afw({filename}): {e}"));
-        e.to_string()
+        afw_error_code(&e).coded(&e.to_string())
     })?;
 
     let dto = FirmwarePackageDto {
@@ -480,7 +537,8 @@ async fn parse_afw(
     *state
         .custom_package
         .lock()
-        .map_err(|_| "estado interno envenenado".to_string())? = Some((filename, parsed));
+        .map_err(|_| UiErrorCode::Internal.coded("estado interno envenenado"))? =
+        Some((filename, parsed));
     Ok(dto)
 }
 
@@ -491,9 +549,28 @@ fn feed_url(model: Model) -> String {
     )
 }
 
+/// Falha de GET: quem chama decide o código da UI (feed × download
+/// × notas da release, que nem chegam à tela). O texto é detalhe/log.
+#[derive(Debug)]
+#[allow(dead_code)] // ReadFailed só é construída no build Windows
+pub(crate) enum HttpError {
+    /// Sem conexão/resposta do serviço (inclui build sem rede).
+    Unreachable(String),
+    /// Respondeu, mas o corpo não pôde ser lido (ou passou do teto).
+    ReadFailed(String),
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HttpError::Unreachable(m) | HttpError::ReadFailed(m) => write!(f, "{m}"),
+        }
+    }
+}
+
 /// GET do feed oficial de firmware: timeout folgado porque baixa o
-/// `.afw` inteiro; erro nomeia o serviço para a tela.
-fn http_get_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+/// `.afw` inteiro; erro nomeia o serviço no detalhe.
+fn http_get_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, HttpError> {
     http_get_bytes_with(
         url,
         max_bytes,
@@ -510,8 +587,10 @@ pub(crate) fn http_get_bytes_with(
     _timeout: Duration,
     _accept: Option<&str>,
     _service: &str,
-) -> Result<Vec<u8>, String> {
-    Err("busca online disponível só no Windows".into())
+) -> Result<Vec<u8>, HttpError> {
+    Err(HttpError::Unreachable(
+        "busca online disponível só no Windows".into(),
+    ))
 }
 
 /// GET HTTPS com limite de bytes, timeout e `Accept` opcionais.
@@ -524,7 +603,7 @@ pub(crate) fn http_get_bytes_with(
     timeout: Duration,
     accept: Option<&str>,
     service: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, HttpError> {
     // Só native-tls (SChannel) compilado: sem selecionar o provider
     // (padrão do ureq é Rustls), a 1ª chamada HTTPS entra em panic.
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -542,12 +621,12 @@ pub(crate) fn http_get_bytes_with(
     }
     let mut resp = request
         .call()
-        .map_err(|e| format!("sem conexão com {service}: {e}"))?;
+        .map_err(|e| HttpError::Unreachable(format!("sem conexão com {service}: {e}")))?;
     resp.body_mut()
         .with_config()
         .limit(max_bytes)
         .read_to_vec()
-        .map_err(|e| format!("falha lendo resposta de {url}: {e}"))
+        .map_err(|e| HttpError::ReadFailed(format!("falha lendo resposta de {url}: {e}")))
 }
 
 #[tauri::command]
@@ -558,13 +637,15 @@ async fn fetch_latest_firmware(
     let model = match model.as_str() {
         "mimas" => Model::Mimas,
         "europa" => Model::Europa,
-        other => return Err(format!("modelo desconhecido: {other}")),
+        other => return Err(UiErrorCode::Internal.coded(&format!("modelo desconhecido: {other}"))),
     };
     let logger = state.logger.clone();
     let (filename, parsed) = tauri::async_runtime::spawn_blocking(move || {
-        let xml_bytes = http_get_bytes(&feed_url(model), 64 * 1024)?;
+        let xml_bytes = http_get_bytes(&feed_url(model), 64 * 1024)
+            .map_err(|e| UiErrorCode::FeedUnreachable.coded(&e.to_string()))?;
         let xml = String::from_utf8_lossy(&xml_bytes);
-        let latest = a50_protocol::parse_update_xml(&xml)?;
+        let latest =
+            a50_protocol::parse_update_xml(&xml).map_err(|e| UiErrorCode::FeedInvalid.coded(&e))?;
         logger.log(&format!(
             "feed oficial: {} (tm-{} tr-{} rm-{} rr-{})",
             latest.filename,
@@ -573,22 +654,25 @@ async fn fetch_latest_firmware(
             latest.targets.rx_mcu,
             latest.targets.rx_radio
         ));
-        let afw_bytes = http_get_bytes(&latest.url, 4 * 1024 * 1024)?;
+        let afw_bytes = http_get_bytes(&latest.url, 4 * 1024 * 1024)
+            .map_err(|e| UiErrorCode::DownloadFailed.coded(&e.to_string()))?;
         let parsed = a50_protocol::parse_afw(&afw_bytes, Some(&latest.filename))
-            .map_err(|e| format!("o .afw baixado não validou: {e}"))?;
+            .map_err(|e| afw_error_code(&e).coded(&format!("o .afw baixado não validou: {e}")))?;
         if parsed.targets != latest.targets {
-            return Err("versões do .afw baixado divergem do nome no feed".into());
+            return Err(
+                UiErrorCode::FeedInvalid.coded("versões do .afw baixado divergem do nome no feed")
+            );
         }
         if latest.model != model || parsed.model != model {
-            return Err(format!(
+            return Err(UiErrorCode::PackageModelMismatch.coded(&format!(
                 "o feed retornou um pacote que não é {}; abortando",
                 model.codename()
-            ));
+            )));
         }
         parsed
             .bins
             .validate_sizes_for(model)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| afw_error_code(&e).coded(&e.to_string()))?;
         logger.log(&format!(
             "firmware atual baixado e validado: {} ({} bytes)",
             latest.filename,
@@ -597,7 +681,7 @@ async fn fetch_latest_firmware(
         Ok::<_, String>((latest.filename, parsed))
     })
     .await
-    .map_err(|e| format!("fetch_latest_firmware falhou: {e}"))??;
+    .map_err(|e| UiErrorCode::Internal.coded(&format!("fetch_latest_firmware falhou: {e}")))??;
 
     let dto = FirmwarePackageDto {
         id: "online".to_string(),
@@ -608,7 +692,8 @@ async fn fetch_latest_firmware(
     *state
         .online_package
         .lock()
-        .map_err(|_| "estado interno envenenado".to_string())? = Some((filename, parsed));
+        .map_err(|_| UiErrorCode::Internal.coded("estado interno envenenado"))? =
+        Some((filename, parsed));
     Ok(dto)
 }
 
@@ -624,30 +709,60 @@ fn start_write(
     state: State<'_, AppState>,
     request: WriteRequest,
 ) -> Result<(), String> {
+    // Palavra de confirmação validada no backend antes de qualquer
+    // outra trava: pt-BR exige GRAVAR, en (e locale desconhecido)
+    // exige WRITE. Divergência não grava nada.
+    if let Err(code) = validate_confirmation(&request.locale, &request.confirmation_word) {
+        state.logger.log(&format!(
+            "start_write recusado: palavra de confirmação divergente (locale={})",
+            request.locale
+        ));
+        return Err(code.coded(&format!("locale={}", request.locale)));
+    }
     // Componentes válidos, sem duplicados (a ordem fixa é do protocolo).
     let mut components: Vec<Component> = Vec::new();
     for id in &request.components {
-        let component =
-            Component::from_id(id).ok_or_else(|| format!("componente desconhecido: {id}"))?;
+        let component = Component::from_id(id).ok_or_else(|| {
+            UiErrorCode::UnknownComponent.coded(&format!("componente desconhecido: {id}"))
+        })?;
         if !components.contains(&component) {
             components.push(component);
         }
     }
     if components.is_empty() {
-        return Err("nenhum componente selecionado".into());
+        return Err(UiErrorCode::NoComponents.coded("nenhum componente selecionado"));
     }
     let detected = HidTransport::detect_model();
     // Europa (Gen 3) não testado em hardware: exige confirmação extra.
     if detected == Some(Model::Europa) && !request.europa_acknowledged {
-        return Err(
+        return Err(UiErrorCode::EuropaNotAcknowledged.coded(
             "aparelho Europa (Gen 3): o suporte a este modelo não foi testado \
-             em hardware real; confirme o aviso de risco para continuar"
-                .into(),
-        );
+             em hardware real; confirme o aviso de risco para continuar",
+        ));
     }
 
-    // Pacote embutido (SHA-256 conferido) ou custom/online já parseado.
+    // "acc": relê e revalida o arquivo do ACC instalado agora
+    // (nunca cópia/cache nosso). Custom/online: já parseados.
     let (label, bins, package_model) = match request.package_id.as_str() {
+        packages::ACC_PACKAGE_ID => {
+            let acc = packages::find_acc_package().map_err(|e| {
+                state
+                    .logger
+                    .log(&format!("start_write recusado (pacote do ACC): {e}"));
+                e.code().coded(e.detail())
+            })?;
+            for line in &acc.log_lines {
+                state.logger.log(line);
+            }
+            (
+                format!(
+                    "Recuperação (ASTRO Command Center) — {}",
+                    packages::ACC_AFW_FILENAME
+                ),
+                acc.package.bins,
+                acc.package.model,
+            )
+        }
         "custom" | "online" => {
             let slot = if request.package_id == "online" {
                 &state.online_package
@@ -656,13 +771,13 @@ fn start_write(
             };
             let guard = slot
                 .lock()
-                .map_err(|_| "estado interno envenenado".to_string())?;
-            let (filename, pkg) = guard
-                .as_ref()
-                .ok_or("nenhum pacote .afw foi lido ainda para este id")?;
+                .map_err(|_| UiErrorCode::Internal.coded("estado interno envenenado"))?;
+            let (filename, pkg) = guard.as_ref().ok_or_else(|| {
+                UiErrorCode::InvalidPackage.coded("nenhum pacote .afw foi lido ainda para este id")
+            })?;
             pkg.bins
                 .validate_sizes_for(pkg.model)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| afw_error_code(&e).coded(&e.to_string()))?;
             (
                 if request.package_id == "online" {
                     format!("Atual (online) — {filename}")
@@ -674,23 +789,18 @@ fn start_write(
             )
         }
         id => {
-            let pkg =
-                packages::embedded_by_id(id).ok_or_else(|| format!("pacote desconhecido: {id}"))?;
-            for line in pkg.verify()? {
-                state.logger.log(&line);
-            }
-            (pkg.label.to_string(), pkg.to_bins(), Model::Mimas)
+            return Err(UiErrorCode::InvalidPackage.coded(&format!("pacote desconhecido: {id}")));
         }
     };
 
     // Trava modelo × pacote: nunca gravar pacote de um modelo no outro.
     if let Some(model) = detected {
         if model != package_model {
-            return Err(format!(
+            return Err(UiErrorCode::PackageModelMismatch.coded(&format!(
                 "pacote {} não pode ser gravado num aparelho {}: modelos diferentes",
                 package_model.label(),
                 model.label()
-            ));
+            )));
         }
     }
     let model = detected.unwrap_or(package_model);
@@ -706,7 +816,7 @@ fn start_write(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return Err("já existe uma gravação em andamento".into());
+        return Err(UiErrorCode::WriteInProgress.coded("já existe uma gravação em andamento"));
     }
     state.stop.store(false, Ordering::SeqCst);
 
@@ -773,9 +883,15 @@ fn run_write(
     let transport = match HidTransport::open() {
         Ok(t) => t,
         Err(e) => {
+            // Registro/log em pt; destaque da UI codificado.
             let message = format!("não consegui abrir o aparelho: {e}");
             emit_log(&app, &logger, message.clone());
-            finish(&app, false, message, None);
+            finish(
+                &app,
+                false,
+                transport_open_error_code(&e).coded(&message),
+                None,
+            );
             return;
         }
     };
@@ -789,7 +905,12 @@ fn run_write(
             model.label()
         );
         emit_log(&app, &logger, message.clone());
-        finish(&app, false, message, None);
+        finish(
+            &app,
+            false,
+            UiErrorCode::PackageModelMismatch.coded(&message),
+            None,
+        );
         return;
     }
 
@@ -806,7 +927,12 @@ fn run_write(
         let present = live.headset_status.map(|status| status.present());
         if let Err(message) = validate_write_selection(model, present, &components) {
             emit_log(&app, &logger, message.clone());
-            finish(&app, false, message, None);
+            finish(
+                &app,
+                false,
+                UiErrorCode::HeadsetNotConnected.coded(&message),
+                None,
+            );
             return;
         }
     }
@@ -903,7 +1029,9 @@ fn run_write(
         std::thread::sleep(Duration::from_secs(2));
     }
 
-    let message = match &final_state {
+    // Texto completo em pt só para o Registro/log; o destaque da UI
+    // vai codificado (err:<codigo>|<detalhe> ou ok:write-complete).
+    let log_message = match &final_state {
         Some(s) => format!(
             "{} Estado agora: base {}.{} | headset {}.{}",
             outcome.message,
@@ -918,8 +1046,28 @@ fn run_write(
             outcome.message
         ),
     };
-    emit_log(&app, &logger, message.clone());
-    finish(&app, outcome.success, message, final_state);
+    emit_log(&app, &logger, log_message);
+    let ui_message = if outcome.success {
+        let completed = outcome
+            .completed
+            .iter()
+            .map(|c| c.code())
+            .collect::<Vec<_>>()
+            .join(",");
+        if final_state.is_some() {
+            format!("ok:write-complete|{completed}")
+        } else {
+            format!("ok:write-complete|{completed};final-state-unread")
+        }
+    } else {
+        let code = outcome.error_code.unwrap_or(UiErrorCode::WriteFailed);
+        if final_state.is_some() {
+            code.coded(&outcome.message)
+        } else {
+            code.coded(&format!("{};final-state-unread", outcome.message))
+        }
+    };
+    finish(&app, outcome.success, ui_message, final_state);
 }
 
 // ----------------------------------------------------------------- run ---
@@ -966,7 +1114,8 @@ pub fn run() {
             request_stop,
             updater::check_app_update,
             updater::install_app_update,
-            updater::open_repository
+            updater::open_repository,
+            updater::open_release_notes
         ])
         .run(tauri::generate_context!())
         .expect("erro ao executar o Astro A50 Updater");

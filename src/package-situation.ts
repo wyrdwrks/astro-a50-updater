@@ -8,6 +8,14 @@
 // Componente sem versão lida conta como desconhecido, nunca como
 // igual nem como diferente — é o caso do headset desconectado, em
 // que a base pode estar atual sem dar para confirmar o headset.
+//
+// As frases vêm do dicionário (chaves sit.*) via tradutor preso ao
+// locale (input.translator); os rótulos de pacote chegam já traduzidos
+// pelo main (pelo id). Import só de tipos de propósito: este módulo é
+// testado com node --test, que exigiria extensão .ts no import, e o
+// tsc do build a recusa sem allowImportingTsExtensions.
+
+import type { Translator } from "./i18n";
 
 export interface PackageDiffSummary {
   baseDiff: number;
@@ -30,6 +38,7 @@ export interface PackageSituationInput {
   onlineDiff: PackageDiffSummary | null;
   installedId: string | null;
   installedLabel: string | null;
+  translator: Translator;
 }
 
 export interface PackageSituation {
@@ -43,10 +52,6 @@ function escapeHtml(text: string): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
-}
-
-function componentsPhrase(count: number): string {
-  return count === 1 ? "1 componente difere" : `${count} componentes diferem`;
 }
 
 function writableDiff(diff: PackageDiffSummary, headsetBlocked: boolean): number {
@@ -63,67 +68,60 @@ function unknownDiff(diff: PackageDiffSummary): number {
 
 // Relação com o pacote selecionado: o que difere dele e o que dá
 // para gravar agora, sem mandar selecionar o que já está selecionado.
+// Sem pacote selecionado (nenhum disponível) não há relação a contar.
+// O pacote "acc" é o de recuperação do ACC instalado, mais antigo que
+// o Atual: com o aparelho já no firmware atual, a frase deixa isso
+// claro para a gravação não parecer uma atualização.
 function selectedRelation(input: PackageSituationInput): string {
-  if (input.selectedId === "online") return "";
+  if (input.selectedId === "online" || input.selectedId === "") return "";
+  const accNote =
+    input.selectedId === "acc"
+      ? input.translator.t("sit.selectedAccOlder")
+      : "";
+  const tr = input.translator;
   const label = escapeHtml(input.selectedLabel);
   const writable = writableDiff(input.selectedDiff, input.headsetBlocked);
   const blocked = blockedDiff(input.selectedDiff, input.headsetBlocked);
   const unknown = unknownDiff(input.selectedDiff);
 
   if (writable > 0) {
-    let text =
-      ` Em relação ao pacote selecionado (${label}), ` +
-      `${componentsPhrase(writable)} e pode${writable === 1 ? "" : "m"} ser gravado${writable === 1 ? "" : "s"} agora`;
-    if (input.headsetBlocked) text += ", só na base";
+    let text = tr.tp("sit.selectedWritable", writable, { label });
+    if (input.headsetBlocked) text += tr.t("sit.selectedBaseOnly");
     text += ".";
     if (blocked > 0) {
-      text +=
-        ` ${componentsPhrase(blocked)} no headset, que está desconectado e fica para quando ele conectar.`;
+      text += tr.tp("sit.selectedBlockedExtra", blocked);
     }
     if (unknown > 0) {
-      text += " Parte das versões não pôde ser lida para comparar.";
+      text += tr.t("sit.selectedUnknownExtra");
     }
-    return text;
+    return text + accNote;
   }
   if (blocked > 0) {
-    return (
-      ` Em relação ao pacote selecionado (${label}), só ` +
-      `${componentsPhrase(blocked)} no headset, que está desconectado: ` +
-      "ligue o headset ou encaixe na base para gravar o dele."
-    );
+    return tr.tp("sit.selectedOnlyBlocked", blocked, { label }) + accNote;
   }
   if (unknown > 0) {
-    return (
-      ` Não deu para comparar tudo com o pacote selecionado (${label}), ` +
-      "porque parte das versões não pôde ser lida."
-    );
+    return tr.t("sit.selectedCannotCompare", { label });
   }
-  return ` O pacote selecionado (${label}) também bate integralmente com o aparelho.`;
+  return tr.t("sit.selectedMatches", { label });
 }
 
 function headsetPendingNote(input: PackageSituationInput): string {
-  return input.headsetBlocked
-    ? " O headset está desconectado: só os componentes da base aparecem; ligue ou encaixe o headset para atualizar o dele também."
-    : "";
+  return input.headsetBlocked ? input.translator.t("sit.headsetPendingNote") : "";
 }
 
 export function packageSituation(input: PackageSituationInput): PackageSituation {
+  const tr = input.translator;
   if (!input.connected) {
     return {
       kind: "",
-      html: input.previewMode
-        ? "<strong>Aparelho não verificado.</strong> Abra o aplicativo compilado para saber se ele já está atualizado."
-        : "<strong>Conecte o aparelho</strong> para saber se ele já está atualizado.",
+      html: tr.t(input.previewMode ? "sit.notVerified" : "sit.connectDevice"),
     };
   }
 
   if (input.zeroWritable > 0) {
     return {
       kind: "warn",
-      html:
-        "<strong>Seu aparelho não está atualizado:</strong> há rádio em 0. " +
-        "Use a Recuperação para corrigir só o rádio afetado." +
-        selectedRelation(input),
+      html: tr.t("sit.zero") + selectedRelation(input),
     };
   }
 
@@ -135,10 +133,7 @@ export function packageSituation(input: PackageSituationInput): PackageSituation
     if (onlineDiff === 0 && onlineUnknown === 0) {
       return {
         kind: "ok",
-        html:
-          "<strong>Seu aparelho já está no firmware atual.</strong> " +
-          "Ele está com o pacote Atual (online); não precisa gravar nada para atualizar." +
-          selectedRelation(input),
+        html: tr.t("sit.upToDate") + selectedRelation(input),
       };
     }
 
@@ -153,12 +148,11 @@ export function packageSituation(input: PackageSituationInput): PackageSituation
       return {
         kind: "warn",
         html:
-          "<strong>A base já está no firmware atual.</strong> " +
           (input.headsetResponding
-            ? "Não deu para ler a versão do headset para confirmar se ele também está."
-            : "O headset está desconectado, então não dá para confirmar a versão dele; ligue o headset ou encaixe na base para conferir." +
+            ? tr.t("sit.baseUpHeadsetUnread")
+            : tr.t("sit.baseUpHeadsetOff") +
               (input.zeroBlockedHeadset
-                ? " O rádio dele está em 0 e precisará da Recuperação quando ele conectar."
+                ? tr.t("sit.headsetZeroNote")
                 : "")) +
           selectedRelation(input),
       };
@@ -172,27 +166,22 @@ export function packageSituation(input: PackageSituationInput): PackageSituation
     ) {
       return {
         kind: "warn",
-        html:
-          "<strong>A base já está no firmware atual. Falta o headset.</strong> " +
-          "Ele está desconectado, então os componentes dele não aparecem para gravar. " +
-          "Ligue o headset ou encaixe na base para atualizar o headset." +
-          selectedRelation(input),
+        html: tr.t("sit.baseUpHeadsetPending") + selectedRelation(input),
       };
     }
 
     if (onlineDiff > 0) {
       const countText =
         onlineUnknown > 0
-          ? `Pelo menos ${componentsPhrase(onlineDiff)} do Atual (online); parte das versões não pôde ser lida.`
-          : `${componentsPhrase(onlineDiff)} do Atual (online).`;
-      const nextStep =
-        input.selectedId === "online"
-          ? " Para atualizar, grave os componentes marcados abaixo."
-          : " Para ficar no firmware atual, selecione Atual (online) e grave os componentes marcados.";
+          ? tr.tp("sit.diffAtLeast", onlineDiff)
+          : tr.tp("sit.diffCount", onlineDiff);
+      const nextStep = tr.t(
+        input.selectedId === "online" ? "sit.nextWriteMarked" : "sit.nextSelectOnline",
+      );
       return {
         kind: "warn",
         html:
-          "<strong>Seu aparelho ainda não está no firmware atual.</strong> " +
+          tr.t("sit.notUpToDateLead") +
           countText +
           nextStep +
           (input.selectedId === "online"
@@ -203,19 +192,14 @@ export function packageSituation(input: PackageSituationInput): PackageSituation
 
     return {
       kind: "warn",
-      html:
-        "<strong>Não deu para confirmar se está atualizado.</strong> " +
-        "Parte das versões não pôde ser lida para comparar com o Atual (online)." +
-        selectedRelation(input),
+      html: tr.t("sit.cannotConfirm") + selectedRelation(input),
     };
   }
 
   if (input.onlineFetchState === "loading" || input.onlineFetchState === "idle") {
     return {
       kind: "",
-      html:
-        "<strong>Conferindo se seu aparelho já está atualizado…</strong>" +
-        selectedRelation(input),
+      html: tr.t("sit.checking") + selectedRelation(input),
     };
   }
 
@@ -224,17 +208,16 @@ export function packageSituation(input: PackageSituationInput): PackageSituation
     return {
       kind: "ok",
       html:
-        `<strong>Seu aparelho está com o pacote ${escapeHtml(input.installedLabel)}.</strong> ` +
-        "Sem o pacote atual online, não dá para confirmar se há uma versão mais nova." +
+        tr.t("sit.installedPackage", {
+          label: escapeHtml(input.installedLabel),
+        }) +
+        tr.t("sit.noOnlineConfirm") +
         (selectedIsInstalled ? "" : selectedRelation(input)),
     };
   }
 
   return {
     kind: "warn",
-    html:
-      "<strong>Não deu para confirmar se está atualizado.</strong> " +
-      "O aparelho não bate integralmente com nenhum pacote mostrado e o firmware atual online não pôde ser conferido." +
-      selectedRelation(input),
+    html: tr.t("sit.cannotConfirmNoMatch") + selectedRelation(input),
   };
 }

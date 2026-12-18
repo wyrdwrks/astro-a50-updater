@@ -18,7 +18,7 @@
 /// formato esperado de versão (`1.2.3`, com pré-release/build opcional):
 /// qualquer outra coisa retorna `None` e o chamador usa o fallback, em
 /// vez de montar uma URL com o que veio no JSON.
-pub(crate) fn release_api_url(version: &str) -> Option<String> {
+fn validated_version(version: &str) -> Option<&str> {
     let version = version.trim();
     let version = version
         .strip_prefix('v')
@@ -30,8 +30,21 @@ pub(crate) fn release_api_url(version: &str) -> Option<String> {
         && version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
-    valid.then(|| {
+    valid.then_some(version)
+}
+
+pub(crate) fn release_api_url(version: &str) -> Option<String> {
+    validated_version(version).map(|version| {
         format!("https://api.github.com/repos/wyrdwrks/astro-a50-updater/releases/tags/v{version}")
+    })
+}
+
+/// Página pública da release da tag `v{versão}` (link "notas na
+/// íntegra" quando o texto trunca na tela Sobre). Mesma validação de
+/// versão da URL da API: nunca monta URL com texto livre.
+pub(crate) fn release_page_url(version: &str) -> Option<String> {
+    validated_version(version).map(|version| {
+        format!("https://github.com/wyrdwrks/astro-a50-updater/releases/tag/v{version}")
     })
 }
 
@@ -464,6 +477,11 @@ mod tests {
         // Versão já com `v` não duplica o prefixo.
         assert!(release_api_url("v1.1.0").unwrap().ends_with("/tags/v1.1.0"));
         assert!(release_api_url("1.2.0-beta.1").is_some());
+        assert_eq!(
+            release_page_url("1.1.0").as_deref(),
+            Some("https://github.com/wyrdwrks/astro-a50-updater/releases/tag/v1.1.0")
+        );
+        assert!(release_page_url("v1.1.0").unwrap().ends_with("/tag/v1.1.0"));
     }
 
     #[test]
@@ -479,6 +497,7 @@ mod tests {
             "1..0",
         ] {
             assert_eq!(release_api_url(version), None, "versão: {version:?}");
+            assert_eq!(release_page_url(version), None, "versão: {version:?}");
         }
     }
 

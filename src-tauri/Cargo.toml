@@ -34,6 +34,11 @@ sha2 = "0.10"
 # protocolo roda em qualquer SO.
 [target.'cfg(windows)'.dependencies]
 hidapi = "2"
+# Registro de desinstalação p/ localizar o ASTRO Command Center
+# instalado (pacote de recuperação em assets\forced_fw). Já era
+# dependência transitiva no Cargo.lock (via embed-resource); aqui
+# vira direta, sem crate novo na árvore.
+winreg = "0.56"
 # Busca do firmware atual no feed oficial: TLS nativo do Windows
 # (SChannel), sem compilar OpenSSL/aws-lc na máquina do usuário.
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
