@@ -415,6 +415,12 @@ const ptBR = {
   "appUpdate.notesFull": "Leia as notas de atualização na íntegra",
   "appUpdate.notesFullFailed":
     "Não consegui abrir o navegador. Acesse github.com/wyrdwrks/astro-a50-updater/releases.",
+  "appUpdate.modal.title": "Atualização do aplicativo disponível",
+  "appUpdate.modal.body":
+    "A versão {version} do Astro A50 Updater está disponível. " +
+    "Deseja baixar e instalar agora? O programa reinicia ao terminar.",
+  "appUpdate.modal.later": "Depois",
+  "appUpdate.modal.now": "Atualizar agora",
 
   "log.title": "Registro",
   "log.subtitle":
@@ -916,6 +922,12 @@ const en: Record<MessageKey, string> = {
   "appUpdate.notesFull": "Read the full update notes",
   "appUpdate.notesFullFailed":
     "Couldn't open the browser. Go to github.com/wyrdwrks/astro-a50-updater/releases.",
+  "appUpdate.modal.title": "App update available",
+  "appUpdate.modal.body":
+    "Version {version} of Astro A50 Updater is available. " +
+    "Download and install it now? The app restarts when it finishes.",
+  "appUpdate.modal.later": "Later",
+  "appUpdate.modal.now": "Update now",
 
   "log.title": "Log",
   "log.subtitle": "Live write progress and log. The full file is in the app's log folder.",

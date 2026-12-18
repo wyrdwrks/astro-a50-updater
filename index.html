@@ -357,6 +357,22 @@
       </div>
     </div>
 
+    <!-- Atualização do aplicativo (verificação ao abrir e de hora em hora) -->
+    <div id="app-update-modal-backdrop" class="modal-backdrop" hidden>
+      <div class="modal modal--app-update" role="dialog" aria-modal="true"
+           aria-labelledby="app-update-modal-title" aria-describedby="app-update-modal-body">
+        <h2 id="app-update-modal-title" data-i18n="appUpdate.modal.title">Atualização do aplicativo disponível</h2>
+        <p id="app-update-modal-body"></p>
+        <p id="app-update-modal-notes" class="app-update__notes app-update-modal__notes" hidden></p>
+        <button id="btn-app-update-modal-notes-full" type="button" class="app-update__notes-full" data-i18n="appUpdate.notesFull" hidden>Leia as notas de atualização na íntegra</button>
+        <p id="app-update-modal-hint" class="hint app-update-modal__hint" role="status" hidden></p>
+        <div class="modal__actions">
+          <button id="btn-app-update-later" type="button" class="btn btn--ghost" data-i18n="appUpdate.modal.later">Depois</button>
+          <button id="btn-app-update-now" type="button" class="btn btn--primary" data-i18n="appUpdate.modal.now">Atualizar agora</button>
+        </div>
+      </div>
+    </div>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

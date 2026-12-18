@@ -1,7 +1,5 @@
 # Astro A50 Updater
 
-Portuguese version: [README.md](README.md)
-
 <div align="center">
   <img src="https://i.imgur.com/3b01aj6.png" alt="Astro A50 Updater" />
 </div>
@@ -15,6 +13,8 @@ Code and downloads: <https://github.com/wyrdwrks/astro-a50-updater>
 [![CI](https://img.shields.io/github/actions/workflow/status/wyrdwrks/astro-a50-updater/ci.yml?label=CI)](https://github.com/wyrdwrks/astro-a50-updater/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/wyrdwrks/astro-a50-updater?label=release)](https://github.com/wyrdwrks/astro-a50-updater/releases/latest)
 [![License: Apache 2.0 + Commons Clause](https://img.shields.io/badge/license-Apache%202.0%20%2B%20Commons%20Clause-blue)](LICENSE)
+
+Portuguese version: [README.md](README.md)
 
 > [!WARNING]
 > This is an independent project, **not affiliated with ASTRO or Logitech**.
@@ -164,15 +164,21 @@ components needed to fix it — without getting stuck where ACC gets stuck.
 
 Astro A50 Updater keeps itself up to date:
 
-- On launch, it silently checks whether a newer version is published in the
+- On launch, and then once an hour while it stays open, it silently checks
+  whether a newer version is published in the
   [GitHub releases](https://github.com/wyrdwrks/astro-a50-updater/releases).
   With no internet or no new version, nothing appears — the check never gets
   in the way of using the app.
+- If there is a new version, a dialog shows which one it is, with the
+  release notes, and you choose **Update now** or **Later**. The dialog
+  never appears during a firmware write: it waits until the write finishes.
+  Choosing **Later** silences the dialog for that version until the next
+  time you open the app (the amber dot on **About** keeps flagging the
+  pending update).
 - The **About** screen also has a button to check manually and a link to the
   project repository: <https://github.com/wyrdwrks/astro-a50-updater>.
-- If there is a new version, the app shows which one it is and only downloads
-  and installs it after your confirmation, with progress on screen. When it
-  finishes, it restarts already on the new version.
+- The app only downloads and installs after your confirmation, with progress
+  on screen. When it finishes, it restarts already on the new version.
 - Every update installer is **signed** and the app verifies that signature
   before installing: an update that does not come from the project's
   official key is refused.

@@ -58,12 +58,11 @@ const ACC_BIN_SHA256: [&str; 4] = [
 ];
 
 /// Pacote do ACC localizado, lido e validado neste instante.
+/// Origem (caminho) e SHA-256 do `.afw` vivem só em `log_lines`:
+/// é o único lugar que os consome (log/Registro), então não há
+/// campos separados duplicando a mesma informação.
 #[derive(Debug)]
 pub struct AccPackage {
-    /// Caminho de onde os bytes foram lidos (origem p/ o log).
-    pub path: PathBuf,
-    /// SHA-256 do `.afw` inteiro, como lido (p/ o log).
-    pub afw_sha256: String,
     pub package: FirmwarePackage,
     /// Linhas de diagnóstico (origem + hashes) p/ log/Registro.
     pub log_lines: Vec<String>,
@@ -383,12 +382,7 @@ fn validate_acc_bytes(
         ));
     }
 
-    Ok(AccPackage {
-        path: path.to_path_buf(),
-        afw_sha256,
-        package,
-        log_lines,
-    })
+    Ok(AccPackage { package, log_lines })
 }
 
 #[cfg(test)]
@@ -526,12 +520,15 @@ mod tests {
         // Candidato ausente antes não esconde o válido.
         let missing = dir.join("nao-existe.afw");
         let found = find_in_candidates(&[missing, path.clone()], &expected).unwrap();
-        assert_eq!(found.path, path);
         assert_eq!(found.package.model, Model::Mimas);
         assert_eq!(found.package.targets, ACC_TARGETS);
-        assert_eq!(found.afw_sha256, format!("{:x}", Sha256::digest(&bytes)));
+        // Origem e hash do .afw inteiro vão no log (único consumidor).
         assert!(found.log_lines[0].contains(&path.display().to_string()));
-        assert!(found.log_lines[1].contains(&found.afw_sha256));
+        assert!(
+            found.log_lines[1].contains(&format!("{:x}", Sha256::digest(&bytes))),
+            "{}",
+            found.log_lines[1]
+        );
 
         // Hash de bin divergente: localizado, mas inválido.
         let wrong = [
@@ -590,7 +587,7 @@ mod tests {
         std::fs::write(&good, &bytes).unwrap();
 
         let found = find_in_candidates(&[bad, good.clone()], &expected).unwrap();
-        assert_eq!(found.path, good);
+        assert!(found.log_lines[0].contains(&good.display().to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,6 +23,10 @@ import {
   recoveryPackageId as chooseRecoveryPackageId,
   recoveryUnavailable,
 } from "./recovery-source";
+import {
+  APP_UPDATE_CHECK_INTERVAL_MS,
+  appUpdateModalDecision,
+} from "./app-update";
 
 // ---------------------------------------------------------------------------
 // Contrato IPC com o backend Rust (comandos Tauri, serde em camelCase)
@@ -193,6 +197,12 @@ let appUpdateState: AppUpdateState = "idle";
 let appUpdateInfo: AppUpdate | null = null;
 let appUpdateError: Msg | null = null;
 let appUpdateSilentPending = true;
+// Modal da atualização: versão dispensada com "Depois" (silencia o
+// modal dela nesta abertura; volta só versão mais nova ou na próxima
+// abertura — ver app-update.ts) e aviso aguardando desbloquear
+// (gravação ou outro modal em andamento).
+let appUpdateDismissedVersion: string | null = null;
+let appUpdateModalPending = false;
 // Polling de 1 s em todas as telas (ver refreshState/scheduleStatePoll).
 let activeSection = "estado";
 let stateReadInFlight: Promise<void> | null = null;
@@ -297,6 +307,15 @@ const appUpdateFill = el<HTMLDivElement>("app-update-fill");
 const appUpdateProgressText = el<HTMLSpanElement>("app-update-progress-text");
 const btnCheckAppUpdate = el<HTMLButtonElement>("btn-check-app-update");
 const btnInstallAppUpdate = el<HTMLButtonElement>("btn-install-app-update");
+const appUpdateModalBackdrop = el<HTMLDivElement>("app-update-modal-backdrop");
+const appUpdateModalBody = el<HTMLParagraphElement>("app-update-modal-body");
+const appUpdateModalNotes = el<HTMLParagraphElement>("app-update-modal-notes");
+const btnAppUpdateModalNotesFull = el<HTMLButtonElement>(
+  "btn-app-update-modal-notes-full",
+);
+const appUpdateModalHint = el<HTMLParagraphElement>("app-update-modal-hint");
+const btnAppUpdateLater = el<HTMLButtonElement>("btn-app-update-later");
+const btnAppUpdateNow = el<HTMLButtonElement>("btn-app-update-now");
 const langButtons = Array.from(
   document.querySelectorAll<HTMLButtonElement>(".lang-switch__btn"),
 );
@@ -1303,7 +1322,9 @@ function setWritingUi(active: boolean): void {
   renderRecovery();
   renderAppUpdate();
   // Checagem silenciosa adiada enquanto gravava: roda ao terminar.
+  // Modal de atualização que esperava a gravação também abre agora.
   if (!active && appUpdateSilentPending) void checkAppUpdate(true);
+  if (!active) maybeShowAppUpdateModal();
   if (!active) scheduleStatePoll();
 }
 
@@ -1321,6 +1342,7 @@ function pollAllowed(): boolean {
     document.visibilityState === "visible" &&
     modalBackdrop.hidden &&
     europaModalBackdrop.hidden &&
+    appUpdateModalBackdrop.hidden &&
     !writing &&
     appUpdateState !== "downloading" &&
     !previewMode &&
@@ -2064,6 +2086,8 @@ function closeConfirmation(): void {
   modalBackdrop.hidden = true;
   confirmationReturnFocus.focus();
   scheduleStatePoll();
+  // Aviso de atualização do aplicativo que esperava este modal.
+  maybeShowAppUpdateModal();
 }
 
 // Gravação (Atualização e Recuperação): modal Europa (Gen 3) e depois a palavra.
@@ -2106,7 +2130,11 @@ function renderAppUpdate(): void {
   const busy = appUpdateState === "checking" || appUpdateState === "downloading";
   const pending =
     appUpdateState === "available" || appUpdateState === "downloading" ||
-    appUpdateState === "installed";
+    appUpdateState === "installed" ||
+    // Rechecagem periódica ou erro com versão já conhecida: o ponto
+    // âmbar continua enquanto a atualização estiver pendente.
+    ((appUpdateState === "checking" || appUpdateState === "error") &&
+      appUpdateInfo !== null);
   navUpdateDot.hidden = !pending;
   if (pending) navSobre.setAttribute("aria-label", t("nav.sobreUpdateAria"));
   else navSobre.removeAttribute("aria-label");
@@ -2170,10 +2198,17 @@ function renderAppUpdate(): void {
   btnInstallAppUpdate.textContent = t(
     appUpdateState === "error" ? "appUpdate.retryBtn" : "appUpdate.installBtn",
   );
+  renderAppUpdateModal();
 }
 
 async function checkAppUpdate(silent: boolean): Promise<void> {
-  if (writing || appUpdateState === "checking" || appUpdateState === "downloading") return;
+  if (writing) {
+    // Gravação bloqueia o updater: a checagem automática (abertura ou
+    // periódica) fica pendente e roda ao terminar a gravação.
+    if (silent) appUpdateSilentPending = true;
+    return;
+  }
+  if (appUpdateState === "checking" || appUpdateState === "downloading") return;
   if (silent) appUpdateSilentPending = false;
   appUpdateState = "checking";
   renderAppUpdate();
@@ -2181,10 +2216,17 @@ async function checkAppUpdate(silent: boolean): Promise<void> {
     const update = await invoke<AppUpdate | null>("check_app_update");
     appUpdateInfo = update;
     appUpdateState = update ? "available" : "uptodate";
+    if (update && silent) {
+      // Só a checagem automática avisa no modal; a manual já mostra o
+      // resultado no Sobre, onde a pessoa está olhando.
+      appUpdateModalPending = true;
+    }
+    if (!update) appUpdateModalPending = false;
   } catch (err) {
     if (silent) {
-      // Offline na abertura: sem erro visível, volta ao estado neutro.
-      appUpdateState = "idle";
+      // Offline: sem erro visível. Versão já conhecida continua
+      // pendente (ponto âmbar e modal já dispensado não voltam).
+      appUpdateState = appUpdateInfo ? "available" : "idle";
     } else {
       appUpdateState = "error";
       appUpdateError = previewMode
@@ -2196,6 +2238,71 @@ async function checkAppUpdate(silent: boolean): Promise<void> {
     }
   }
   renderAppUpdate();
+  maybeShowAppUpdateModal();
+}
+
+// Modal de atualização do aplicativo (padrão do launcher WyrdWrks,
+// adaptado): abre quando a checagem automática acha versão nova e
+// nada bloqueia; durante gravação ou com outro modal aberto, o aviso
+// espera e abre ao desbloquear. "Depois" silencia aquela versão
+// nesta abertura (ponto âmbar continua); volta só versão mais nova
+// ou na próxima abertura. Regra pura em app-update.ts.
+let appUpdateReturnFocus: HTMLElement | null = null;
+
+function renderAppUpdateModal(): void {
+  const version = appUpdateInfo?.version ?? "";
+  appUpdateModalBody.textContent = t("appUpdate.modal.body", {
+    version: appVersionLabel(version),
+  });
+  const notes = appUpdateInfo?.body?.trim() ?? "";
+  appUpdateModalNotes.hidden = !notes;
+  if (notes) appUpdateModalNotes.textContent = notes;
+  btnAppUpdateModalNotesFull.hidden = true;
+  if (!appUpdateModalBackdrop.hidden && notes) scheduleNotesTruncationCheck();
+}
+
+function maybeShowAppUpdateModal(): void {
+  if (!appUpdateModalPending) return;
+  const decision = appUpdateModalDecision({
+    version: appUpdateInfo?.version ?? null,
+    dismissedVersion: appUpdateDismissedVersion,
+    writing,
+    modalOpen:
+      !modalBackdrop.hidden ||
+      !europaModalBackdrop.hidden ||
+      !appUpdateModalBackdrop.hidden,
+    installing: appUpdateState === "downloading",
+  });
+  if (decision === "skip") {
+    appUpdateModalPending = false;
+    return;
+  }
+  if (decision === "wait") return;
+  appUpdateModalPending = false;
+  const active = document.activeElement;
+  appUpdateReturnFocus =
+    active instanceof HTMLElement && active !== document.body ? active : null;
+  stopStatePoll();
+  appUpdateModalHint.hidden = true;
+  renderAppUpdateModal();
+  appUpdateModalBackdrop.hidden = false;
+  scheduleNotesTruncationCheck();
+  // Foco no "Depois": nada acontece sem a pessoa escolher atualizar.
+  btnAppUpdateLater.focus();
+}
+
+function dismissAppUpdateModal(): void {
+  if (appUpdateModalBackdrop.hidden) return;
+  appUpdateDismissedVersion = appUpdateInfo?.version ?? appUpdateDismissedVersion;
+  appUpdateModalPending = false;
+  appUpdateModalBackdrop.hidden = true;
+  const target =
+    appUpdateReturnFocus?.isConnected && !appUpdateReturnFocus.hasAttribute("disabled")
+      ? appUpdateReturnFocus
+      : navSobre;
+  appUpdateReturnFocus = null;
+  target.focus();
+  scheduleStatePoll();
 }
 
 async function installAppUpdate(): Promise<void> {
@@ -2277,21 +2384,27 @@ async function registerAppUpdateEvents(): Promise<void> {
   }
 }
 
-// Truncamento real das notas: o clamp corta em 4 linhas (3 na janela
-// estreita); se o conteúdo passa da altura visível, oferece o link
-// para a release. Medição adiada para depois do layout e refeita ao
-// entrar no Sobre, trocar idioma ou redimensionar.
+// Truncamento real das notas: o clamp corta em 4 linhas no Sobre
+// (3 na janela estreita) e 6 no modal (4 na estreita); se o conteúdo
+// passa da altura visível, oferece o link para a release. Medição
+// adiada para depois do layout e refeita ao entrar no Sobre, abrir o
+// modal, trocar idioma ou redimensionar.
 let notesTruncationFrame = 0;
 function scheduleNotesTruncationCheck(): void {
   cancelAnimationFrame(notesTruncationFrame);
   notesTruncationFrame = requestAnimationFrame(() => {
-    if (appUpdateNotes.hidden || !appUpdateInfo) {
-      btnAppUpdateNotesFull.hidden = true;
-      return;
-    }
-    const truncated =
-      appUpdateNotes.scrollHeight > appUpdateNotes.clientHeight + 1;
-    btnAppUpdateNotesFull.hidden = !truncated;
+    const measure = (notes: HTMLElement, link: HTMLButtonElement): void => {
+      link.hidden =
+        notes.hidden ||
+        !appUpdateInfo ||
+        notes.scrollHeight <= notes.clientHeight + 1;
+    };
+    measure(appUpdateNotes, btnAppUpdateNotesFull);
+    measure(
+      appUpdateModalNotes,
+      btnAppUpdateModalNotesFull,
+    );
+    if (appUpdateModalBackdrop.hidden) btnAppUpdateModalNotesFull.hidden = true;
   });
 }
 window.addEventListener("resize", scheduleNotesTruncationCheck);
@@ -2299,10 +2412,12 @@ window.addEventListener("resize", scheduleNotesTruncationCheck);
 let appRepoHintKey: "appUpdate.repoOpenFailed" | "appUpdate.notesFullFailed" =
   "appUpdate.repoOpenFailed";
 
-async function openReleaseNotes(): Promise<void> {
+async function openReleaseNotes(
+  hint: HTMLElement = appRepoHint,
+): Promise<void> {
   const version = appUpdateInfo?.version;
   if (!version) return;
-  appRepoHint.hidden = true;
+  hint.hidden = true;
   if (!previewMode) {
     try {
       await invoke("open_release_notes", { version });
@@ -2322,9 +2437,9 @@ async function openReleaseNotes(): Promise<void> {
         )
       : null;
   if (!opened) {
-    appRepoHint.hidden = false;
+    hint.hidden = false;
     appRepoHintKey = "appUpdate.notesFullFailed";
-    appRepoHint.textContent = t(appRepoHintKey);
+    hint.textContent = t(appRepoHintKey);
   }
 }
 
@@ -2370,6 +2485,22 @@ btnCheckAppUpdate.addEventListener("click", () => void checkAppUpdate(false));
 btnInstallAppUpdate.addEventListener("click", () => void installAppUpdate());
 btnRepo.addEventListener("click", () => void openRepository());
 btnAppUpdateNotesFull.addEventListener("click", () => void openReleaseNotes());
+btnAppUpdateModalNotesFull.addEventListener("click", () =>
+  void openReleaseNotes(appUpdateModalHint),
+);
+btnAppUpdateLater.addEventListener("click", dismissAppUpdateModal);
+appUpdateModalBackdrop.addEventListener("click", (event) => {
+  if (event.target === appUpdateModalBackdrop) dismissAppUpdateModal();
+});
+btnAppUpdateNow.addEventListener("click", () => {
+  // Fluxo existente: progresso e erro aparecem no card do Sobre.
+  appUpdateModalPending = false;
+  appUpdateModalBackdrop.hidden = true;
+  appUpdateReturnFocus = null;
+  showSection("sobre");
+  navSobre.focus();
+  void installAppUpdate();
+});
 afwInput.addEventListener("change", () => {
   const file = afwInput.files?.[0];
   if (file) void handleAfwFile(file);
@@ -2402,6 +2533,7 @@ btnEuropaCancel.addEventListener("click", () => {
   europaModalBackdrop.hidden = true;
   confirmationReturnFocus.focus();
   scheduleStatePoll();
+  maybeShowAppUpdateModal();
 });
 btnEuropaContinue.addEventListener("click", () => {
   europaAcknowledged = true;
@@ -2413,6 +2545,7 @@ europaModalBackdrop.addEventListener("click", (event) => {
     europaModalBackdrop.hidden = true;
     confirmationReturnFocus.focus();
     scheduleStatePoll();
+    maybeShowAppUpdateModal();
   }
 });
 btnCancel.addEventListener("click", closeConfirmation);
@@ -2426,7 +2559,9 @@ document.addEventListener("keydown", (event) => {
       ? europaModalBackdrop
       : !modalBackdrop.hidden
         ? modalBackdrop
-        : null;
+        : !appUpdateModalBackdrop.hidden
+          ? appUpdateModalBackdrop
+          : null;
     if (backdrop) {
       const focusables = Array.from(
         backdrop.querySelectorAll<HTMLElement>(
@@ -2455,8 +2590,12 @@ document.addEventListener("keydown", (event) => {
     europaModalBackdrop.hidden = true;
     confirmationReturnFocus.focus();
     scheduleStatePoll();
+    maybeShowAppUpdateModal();
   } else if (!modalBackdrop.hidden) {
     closeConfirmation();
+  } else if (!appUpdateModalBackdrop.hidden) {
+    // Esc no modal de atualização = "Depois".
+    dismissAppUpdateModal();
   }
 });
 confirmInput.addEventListener("input", validateConfirm);
@@ -2533,6 +2672,9 @@ function applyLocale(): void {
   if (!appRepoHint.hidden) {
     appRepoHint.textContent = t(appRepoHintKey);
   }
+  if (!appUpdateModalHint.hidden) {
+    appUpdateModalHint.textContent = t("appUpdate.notesFullFailed");
+  }
   if (!modalBackdrop.hidden) {
     buildConfirmationBody();
     validateConfirm();
@@ -2560,8 +2702,15 @@ if (secaoInicial && panels.some((panel) => panel.dataset.panel === secaoInicial)
 void loadAppVersion();
 void registerWriteEvents();
 void registerAppUpdateEvents();
-// Checagem silenciosa ao abrir: só o ponto no Sobre se houver novidade.
+// Checagem silenciosa ao abrir e de hora em hora enquanto aberto
+// (mesma cadência do launcher WyrdWrks): havendo versão nova, modal
+// com versão e notas — nunca durante gravação nem com outro modal
+// aberto; nesses casos o aviso espera (ver app-update.ts).
 void checkAppUpdate(true);
+window.setInterval(
+  () => void checkAppUpdate(true),
+  APP_UPDATE_CHECK_INTERVAL_MS,
+);
 void loadPackages()
   .then(() => readState(false))
   .then(() => {

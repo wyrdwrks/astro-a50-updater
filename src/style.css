@@ -487,6 +487,14 @@ label.btn{cursor:pointer}
 }
 @media (max-width:760px){.nav__update-dot{position:absolute;top:8px;right:8px;margin:0}}
 
+/* Modal de atualização do aplicativo: notas com clamp próprio (cabe
+   sem rolagem nos dois tamanhos de janela); link da íntegra só com
+   truncamento real, como no Sobre. */
+.modal--app-update .modal__actions{flex-wrap:wrap}
+.app-update-modal__notes{-webkit-line-clamp:6}
+.app-update-modal__hint{margin:6px 0 0}
+@media (max-width:860px){.app-update-modal__notes{-webkit-line-clamp:4}}
+
 /* Recuperação: estado vazio em evidência (sem rádio gravável em 0).
    Ocupa a altura restante e centraliza; os cards de ação só aparecem
    quando há rádio em 0 para gravar. */

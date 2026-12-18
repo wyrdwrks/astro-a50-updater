@@ -1,7 +1,5 @@
 # Astro A50 Updater
 
-English version: [README.en.md](README.en.md)
-
 <div align="center">
   <img src="https://i.imgur.com/3b01aj6.png" alt="Astro A50 Updater" />
 </div>
@@ -14,6 +12,8 @@ Código e downloads: <https://github.com/wyrdwrks/astro-a50-updater>
 [![CI](https://img.shields.io/github/actions/workflow/status/wyrdwrks/astro-a50-updater/ci.yml?label=CI)](https://github.com/wyrdwrks/astro-a50-updater/actions/workflows/ci.yml)
 [![Release mais recente](https://img.shields.io/github/v/release/wyrdwrks/astro-a50-updater?label=release)](https://github.com/wyrdwrks/astro-a50-updater/releases/latest)
 [![Licença: Apache 2.0 + Commons Clause](https://img.shields.io/badge/licen%C3%A7a-Apache%202.0%20%2B%20Commons%20Clause-blue)](LICENSE)
+
+English version: [README.en.md](README.en.md)
 
 > [!WARNING]
 > Este é um projeto independente, **sem afiliação com a ASTRO ou a Logitech**.
@@ -164,16 +164,22 @@ sem travar onde o ACC trava.
 
 O Astro A50 Updater se mantém atualizado sozinho:
 
-- Ao abrir, ele verifica em silêncio se existe uma versão mais nova
-  publicada nas [releases do GitHub](https://github.com/wyrdwrks/astro-a50-updater/releases).
+- Ao abrir, e depois de hora em hora enquanto fica aberto, ele verifica
+  em silêncio se existe uma versão mais nova publicada nas
+  [releases do GitHub](https://github.com/wyrdwrks/astro-a50-updater/releases).
   Sem internet ou sem versão nova, nada aparece — a verificação nunca
   atrapalha o uso.
+- Havendo versão nova, um aviso mostra qual é, com as notas da versão, e
+  você escolhe **Atualizar agora** ou **Depois**. O aviso nunca aparece
+  durante uma gravação de firmware: espera ela terminar. Escolher
+  **Depois** silencia o aviso daquela versão até a próxima abertura do
+  programa (o ponto âmbar no **Sobre** continua indicando a atualização
+  pendente).
 - Na tela **Sobre** há também um botão para verificar manualmente e um
   link para o repositório do projeto:
   <https://github.com/wyrdwrks/astro-a50-updater>.
-- Havendo versão nova, o aplicativo mostra qual é e só baixa e instala
-  depois da sua confirmação, com o progresso na tela. Ao terminar, ele
-  reinicia já na versão nova.
+- O aplicativo só baixa e instala depois da sua confirmação, com o
+  progresso na tela. Ao terminar, ele reinicia já na versão nova.
 - Todo instalador de atualização é **assinado** e o aplicativo confere
   essa assinatura antes de instalar: uma atualização que não venha da
   chave oficial do projeto é recusada.
