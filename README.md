@@ -1,16 +1,13 @@
 # Astro A50 Updater
 
+**Atualize e recupere o firmware do seu Astro A50 no Windows — inclusive quando o ASTRO Command Center trava em 75% e o rádio do headset fica em `0`.**
+
+Windows · Tauri 2 (Rust + Vite/TypeScript) ·
+Código e downloads: <https://github.com/wyrdwrks/astro-a50-updater>
+
 [![CI](https://img.shields.io/github/actions/workflow/status/wyrdwrks/astro-a50-updater/ci.yml?label=CI)](https://github.com/wyrdwrks/astro-a50-updater/actions/workflows/ci.yml)
 [![Release mais recente](https://img.shields.io/github/v/release/wyrdwrks/astro-a50-updater?label=release)](https://github.com/wyrdwrks/astro-a50-updater/releases/latest)
 [![Licença: Apache 2.0 + Commons Clause](https://img.shields.io/badge/licen%C3%A7a-Apache%202.0%20%2B%20Commons%20Clause-blue)](LICENSE)
-
-**Atualize e recupere o firmware do seu Astro A50 no Windows — inclusive quando o ASTRO Command Center trava em 75% e o rádio do headset fica em `0`.**
-
-Windows · Tauri 2 (Rust + Vite/TypeScript)
-
-<div align="center">
-  <img src="https://i.imgur.com/9GONArZ.png" alt="Astro A50 Updater" />
-</div>
 
 > [!WARNING]
 > Este é um projeto independente, **sem afiliação com a ASTRO ou a Logitech**.
@@ -57,9 +54,16 @@ sem travar onde o ACC trava.
 
 ## Recursos
 
-- **Estado do aparelho para leigos** — base e headset com selo
-  "Funcionando" ou "Precisa de recuperação", versões em linguagem simples e
-  uma frase dizendo o que fazer em seguida. Sem jargão desnecessário.
+- **Estado do aparelho para leigos, em tempo real** — o aplicativo se
+  mantém sincronizado com o aparelho a cada segundo (bateria, carregando,
+  conexão e presença do headset) nas telas Estado e Atualização e na barra
+  lateral, sem resetar o pacote ou os componentes que você selecionou.
+  Base e headset têm selo "Funcionando", "Desconectado" (headset desligado
+  fora da base, sem bateria exibida) ou "Precisa de recuperação", versões
+  em linguagem simples e uma frase dizendo o que fazer em seguida. O
+  polling pausa com a janela oculta, durante gravação de firmware, durante
+  a atualização do aplicativo e com a confirmação de gravação aberta.
+  Sem jargão desnecessário.
 - **Firmware atual do feed oficial** — o pacote mais recente é baixado de
   `update.astrogaming.com` (`mimas_a50.xml` no Gen 4, `europa_a50.xml` no
   Gen 3) e validado antes de qualquer gravação.
@@ -75,6 +79,12 @@ sem travar onde o ACC trava.
   e rádio do headset, cada um com `atual → alvo` e selo "(atualizado)"
   quando já está na versão do pacote. Por padrão, só os que diferem vêm
   marcados.
+- **Sem headset, só a base** — com o headset desligado e fora da base, os
+  componentes dele nem aparecem para gravar (Atualização e Recuperação): só
+  a base pode ser atualizada ou recuperada, e o programa avisa o que falta
+  do headset. Ligar ou encaixar o headset traz as opções de volta. No Gen 3
+  essa trava não se aplica, porque o sinal de presença não foi validado
+  nesse modelo.
 - **Recuperação direta** — se o rádio estiver em `0`, a tela de Recuperação
   abre direto no problema e grava **só o(s) rádio(s)**, que é o que resolve
   o defeito clássico.

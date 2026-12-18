@@ -154,6 +154,40 @@ impl Component {
     }
 }
 
+/// Sem headset presente, só a base pode ser gravada: componente do
+/// headset (slave) exige presença confirmada pelo status da base
+/// (encaixado ou ligado). Presença desconhecida também recusa — não
+/// dá para gravar no escuro. Europa fica fora da trava: a semântica
+/// do byte de status não foi validada em hardware Gen 3, e bloquear
+/// por um sinal não confirmado poderia impedir uma gravação válida.
+pub fn validate_write_selection(
+    model: crate::Model,
+    headset_present: Option<bool>,
+    components: &[Component],
+) -> Result<(), String> {
+    if model == crate::Model::Europa {
+        return Ok(());
+    }
+    if !components.iter().any(|c| c.is_headset()) {
+        return Ok(());
+    }
+    match headset_present {
+        Some(true) => Ok(()),
+        Some(false) => Err(
+            "o headset está desconectado (desligado e fora da base): só a base \
+             pode ser gravada agora. Ligue o headset ou encaixe na base e tente \
+             de novo para gravar componentes do headset"
+                .into(),
+        ),
+        None => Err(
+            "não consegui confirmar se o headset está conectado: componentes \
+             do headset não serão gravados. Ligue o headset ou encaixe na base \
+             e tente de novo"
+                .into(),
+        ),
+    }
+}
+
 /// Dados por chunk, fiéis ao loop do ACC: slave cheio encurta p/ par
 /// (prefixo 0x0a); base envia o bruto inteiro. Tratar a base como slave
 /// grava o 0x0a, desloca a imagem e o final falha com HID_ERROR_NO_APP.

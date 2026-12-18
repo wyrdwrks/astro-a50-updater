@@ -18,7 +18,7 @@
             <svg viewBox="0 0 32 32" width="26" height="26"><path d="M5 23 L12 9 L16 18 L20 9 L27 23" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </span>
           <span class="brand__text">
-            <h1 class="brand__name">Astro A50 Updater</h1>
+            <h1 class="brand__name">Astro A50</h1>
             <span class="brand__sub">Gen 4</span>
           </span>
           <button id="btn-collapse" type="button" class="collapse-btn" aria-label="Recolher menu lateral" aria-expanded="true">
@@ -73,7 +73,7 @@
               <h2 id="state-title">Estado do aparelho</h2>
               <p>Veja o que está conectado e se está tudo certo.</p>
             </div>
-            <button id="btn-read" type="button" class="btn btn--ghost">Atualizar</button>
+            <button id="btn-read" type="button" class="btn btn--ghost" title="Ler o aparelho agora — esta tela já atualiza sozinha a cada segundo">Atualizar</button>
           </header>
           <p id="europa-banner" class="banner banner--warn" role="status" hidden>
             <strong>Astro A50 Gen 3 (Europa) detectado — suporte não testado.</strong>
@@ -170,6 +170,7 @@
               <h3 id="components-title"><span class="step">2</span> Componentes a gravar</h3>
             </div>
             <div id="component-list" class="component-list"></div>
+            <p id="components-note" class="hint" role="status" hidden></p>
           </div>
 
           <div class="card" id="write-card" aria-labelledby="write-title" hidden>
@@ -188,12 +189,20 @@
             <h2 id="recovery-title">Recuperação</h2>
             <p>Para o defeito em que um rádio lê 0 e a atualização oficial trava em 75%.</p>
           </header>
-          <div class="card">
+          <div id="recovery-empty" class="card recovery-empty" role="status" aria-live="polite" hidden>
+            <span id="recovery-empty-icon" class="recovery-empty__seal" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="34" height="34"><path d="M5 12.5l4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </span>
+            <h3 id="recovery-empty-title" class="recovery-empty__title">Nenhum rádio está em 0. Nada precisa de recuperação.</h3>
+            <p id="recovery-empty-purpose" class="recovery-empty__text"></p>
+            <p id="recovery-empty-next" class="recovery-empty__text"></p>
+          </div>
+          <div class="card" id="recovery-what-card">
             <h3>O que será corrigido</h3>
             <p id="recovery-what" class="note note--flush">Ela grava <strong>só o rádio em 0</strong>, com o
               firmware oficial do modelo. Os demais componentes não são tocados.</p>
           </div>
-          <div class="card">
+          <div class="card" id="recovery-how-card">
             <h3>Como fazer</h3>
             <ol class="steps-list steps-list--numbered">
               <li>Headset encaixado na base, ligado e com carga; chave da base em PC.</li>
@@ -282,7 +291,7 @@
                 <h3>Registro da gravação</h3>
                 <button id="btn-copy-log" type="button" class="btn btn--ghost btn--small">Copiar registro</button>
               </div>
-              <pre id="log" class="log" aria-live="off" tabindex="0"></pre>
+              <pre id="log" class="log" aria-live="off" tabindex="0" aria-label="Registro da gravação"></pre>
             </div>
             <div id="result" class="result" role="status" hidden></div>
           </div>

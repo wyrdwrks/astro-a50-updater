@@ -1,9 +1,12 @@
 // Astro A50 Updater — prepara a release a partir da tag.
 //
 // A tag vX.Y.Z é a única fonte da versão publicada: este script grava a
-// versão no src-tauri/tauri.conf.json (campo version e título da janela
-// principal) e no <title> do index.html. No workflow de release ele roda
-// só no runner, antes do build — nada volta para o repositório, e a
+// versão só no campo version do src-tauri/tauri.conf.json. O título da
+// janela principal e o <title> do index.html ficam só com o nome do app,
+// sem versão (a versão aparece na sidebar e no Sobre, via getVersion());
+// o script confere os dois títulos e não os altera. No workflow de
+// release ele roda só no runner, antes do build — nada volta para o
+// repositório, e a
 // versão que estiver no tauri.conf.json é apenas a base de
 // desenvolvimento (é ela que o getVersion() mostra no `npm run dev`).
 //
@@ -44,12 +47,6 @@ export function parseReleaseTag(tag) {
   return parts.join(".");
 }
 
-// Título atual aceito: o nome do app, com ou sem a versão de uma
-// preparação anterior (rodar o script de novo com outra tag atualiza).
-const TITLE_PATTERN = new RegExp(
-  `^${APP_NAME}( v\\d+\\.\\d+\\.\\d+)?$`,
-);
-
 function replaceOnce(text, pattern, replacement, description) {
   const matches = text.match(new RegExp(pattern, "g"));
   if (!matches || matches.length !== 1) {
@@ -63,7 +60,6 @@ function replaceOnce(text, pattern, replacement, description) {
 
 export function prepareRelease(tag, rootDir) {
   const version = parseReleaseTag(tag);
-  const title = `${APP_NAME} v${version}`;
 
   const configPath = join(rootDir, "src-tauri", "tauri.conf.json");
   const indexPath = join(rootDir, "index.html");
@@ -88,10 +84,18 @@ export function prepareRelease(tag, rootDir) {
   const mainWindows = Array.isArray(windows)
     ? windows.filter((w) => w?.label === "main")
     : [];
-  if (mainWindows.length !== 1 || !TITLE_PATTERN.test(mainWindows[0].title ?? "")) {
+  if (mainWindows.length !== 1 || mainWindows[0].title !== APP_NAME) {
     throw new Error(
       `src-tauri/tauri.conf.json sem exatamente uma janela "main" com ` +
-        `título "${APP_NAME}" (com ou sem versão). Nada foi alterado.`,
+        `título "${APP_NAME}" (sem versão). Nada foi alterado.`,
+    );
+  }
+  const indexTitles = indexText.match(/<title>[^<]*<\/title>/g) ?? [];
+  if (indexTitles.length !== 1 || indexTitles[0] !== `<title>${APP_NAME}</title>`) {
+    throw new Error(
+      `Estrutura inesperada: esperado exatamente um <title>${APP_NAME}</title> ` +
+        `(sem versão) em index.html, encontrado ${indexTitles.length}. ` +
+        "Nada foi alterado.",
     );
   }
 
@@ -99,29 +103,16 @@ export function prepareRelease(tag, rootDir) {
   // Substituição pontual em vez de reserializar o JSON: o resto do
   // arquivo (formatação, ordem das chaves, pubkey do updater) fica
   // byte a byte como estava.
-  let newConfigText = replaceOnce(
+  const newConfigText = replaceOnce(
     configText,
     /"version"\s*:\s*"[^"]*"/,
     `"version": "${version}"`,
     'campo "version" em src-tauri/tauri.conf.json',
   );
-  newConfigText = replaceOnce(
-    newConfigText,
-    new RegExp(`"title"\\s*:\\s*"${APP_NAME}( v\\d+\\.\\d+\\.\\d+)?"`),
-    `"title": "${title}"`,
-    `título da janela em src-tauri/tauri.conf.json`,
-  );
-  const newIndexText = replaceOnce(
-    indexText,
-    new RegExp(`<title>${APP_NAME}( v\\d+\\.\\d+\\.\\d+)?</title>`),
-    `<title>${title}</title>`,
-    "<title> em index.html",
-  );
 
-  // --- escrita (só depois de tudo validado) ---
+  // --- escrita (só depois de tudo validado; index.html não é tocado) ---
   writeFileSync(configPath, newConfigText);
-  writeFileSync(indexPath, newIndexText);
-  return { version, title };
+  return { version };
 }
 
 const isMain =
@@ -134,10 +125,10 @@ if (isMain) {
   }
   try {
     const rootDir = join(dirname(fileURLToPath(import.meta.url)), "..");
-    const { version, title } = prepareRelease(tag, rootDir);
+    const { version } = prepareRelease(tag, rootDir);
     console.log(
-      `Release v${version}: version e título "${title}" gravados em ` +
-        "src-tauri/tauri.conf.json e index.html (só neste checkout).",
+      `Release v${version}: version gravada em src-tauri/tauri.conf.json ` +
+        `(só neste checkout); título da janela permanece "${APP_NAME}".`,
     );
   } catch (error) {
     console.error(error.message);

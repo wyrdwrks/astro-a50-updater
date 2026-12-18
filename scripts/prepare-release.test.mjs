@@ -65,23 +65,20 @@ function readFixture(root) {
   };
 }
 
-test("tag válida grava versão e títulos na cópia temporária", (t) => {
+test("tag válida grava só a versão e mantém os títulos sem versão", (t) => {
   const root = makeFixture(t);
 
   const result = prepareRelease("v1.2.3", root);
 
-  assert.deepEqual(result, {
-    version: "1.2.3",
-    title: "Astro A50 Updater v1.2.3",
-  });
+  assert.deepEqual(result, { version: "1.2.3" });
   const { config, index } = readFixture(root);
   const parsed = JSON.parse(config);
   assert.equal(parsed.version, "1.2.3");
-  assert.equal(parsed.app.windows[0].title, "Astro A50 Updater v1.2.3");
+  assert.equal(parsed.app.windows[0].title, "Astro A50 Updater");
   // O resto do arquivo não muda: pubkey e demais campos intactos.
   assert.equal(parsed.plugins.updater.pubkey, "chave-publica-de-teste");
   assert.equal(parsed.productName, "Astro A50 Updater");
-  assert.match(index, /<title>Astro A50 Updater v1\.2\.3<\/title>/);
+  assert.equal(index, INDEX);
 });
 
 test("rodar de novo com outra tag atualiza a versão já gravada", (t) => {
@@ -92,11 +89,8 @@ test("rodar de novo com outra tag atualiza a versão já gravada", (t) => {
 
   const { config, index } = readFixture(root);
   assert.equal(JSON.parse(config).version, "2.0.0");
-  assert.equal(
-    JSON.parse(config).app.windows[0].title,
-    "Astro A50 Updater v2.0.0",
-  );
-  assert.match(index, /<title>Astro A50 Updater v2\.0\.0<\/title>/);
+  assert.equal(JSON.parse(config).app.windows[0].title, "Astro A50 Updater");
+  assert.equal(index, INDEX);
 });
 
 test("limites do MSI: 255.255.65535 passa", () => {
@@ -146,12 +140,16 @@ test("estrutura inesperada no index.html falha sem tocar o config", (t) => {
   assert.deepEqual(readFixture(root), before);
 });
 
-test("janela main ausente ou com título estranho falha sem alterar", (t) => {
+test("janela main ausente ou com título estranho/com versão falha sem alterar", (t) => {
   for (const config of [
     CONFIG.replace('"label": "main"', '"label": "outra"'),
     CONFIG.replace(
       '"title": "Astro A50 Updater"',
       '"title": "Janela qualquer"',
+    ),
+    CONFIG.replace(
+      '"title": "Astro A50 Updater"',
+      '"title": "Astro A50 Updater v1.0.0"',
     ),
     CONFIG.replace('  "version": "1.0.0"\n', ""),
   ]) {
@@ -185,4 +183,9 @@ test("CLI: tag válida sai 0 e grava; inválida sai 1 e não grava", (t) => {
   });
   assert.equal(valid.status, 0, valid.stderr);
   assert.equal(JSON.parse(readFixture(root).config).version, "3.4.5");
+  assert.equal(
+    JSON.parse(readFixture(root).config).app.windows[0].title,
+    "Astro A50 Updater",
+  );
+  assert.equal(readFixture(root).index, INDEX);
 });

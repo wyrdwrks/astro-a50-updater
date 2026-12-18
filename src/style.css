@@ -256,7 +256,7 @@ h1 { text-wrap: balance; }
 .brand__text{display:flex;flex-direction:column;line-height:1.2;min-width:0}
 .brand__name{font-size:16.5px;margin:0;letter-spacing:-.01em;white-space:nowrap}
 .brand__sub{color:var(--muted);font-size:12.5px;white-space:nowrap}
-.collapse-btn{margin-left:auto;appearance:none;background:transparent;border:1px solid var(--border);color:var(--muted);border-radius:8px;width:36px;height:36px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none}
+.collapse-btn{margin-left:auto;appearance:none;background:transparent;border:1px solid var(--border);color:var(--muted);border-radius:8px;width:44px;height:44px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none}
 .collapse-btn:hover{color:var(--text);background:var(--panel-2)}
 .collapse-btn:focus-visible,.nav__item:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .nav{display:flex;flex-direction:column;gap:4px}
@@ -268,7 +268,9 @@ h1 { text-wrap: balance; }
 .nav__item:disabled{opacity:.45;cursor:not-allowed}
 .nav__badge{margin-left:auto;font-size:11.5px;font-weight:700;color:var(--accent-ink);background:var(--accent);border-radius:999px;padding:2px 8px}
 .sidebar__foot{margin-top:auto;border-top:1px solid var(--border);padding:14px 8px 2px}
-.side-status{display:flex;align-items:center;gap:9px;margin:0;font-size:13.5px;font-weight:600}
+.side-status{display:flex;align-items:flex-start;gap:9px;margin:0;font-size:13.5px;font-weight:600;line-height:1.35}
+.side-status .dot{margin-top:5px}
+#side-status-text{min-width:0;white-space:normal;overflow-wrap:anywhere}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--muted);flex:none}
 .dot.is-ok{background:var(--ok)} .dot.is-error{background:var(--danger)} .dot.is-busy{background:var(--accent)}
 .side-versions{color:var(--muted);font-size:12.5px;margin:8px 0 0 18px;line-height:1.6}
@@ -481,3 +483,27 @@ label.btn{cursor:pointer}
   .app-update__notes{-webkit-line-clamp:3}
 }
 @media (max-width:760px){.nav__update-dot{position:absolute;top:8px;right:8px;margin:0}}
+
+/* Recuperação: estado vazio em evidência (sem rádio gravável em 0).
+   Ocupa a altura restante e centraliza; os cards de ação só aparecem
+   quando há rádio em 0 para gravar. */
+[data-panel="recuperacao"]{flex:1;min-height:0}
+.recovery-empty{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:14px;padding:32px}
+.recovery-empty__seal{width:76px;height:76px;flex:none;display:grid;place-items:center;border-radius:50%;border:1px solid var(--ok-border);background:var(--ok-bg);color:var(--ok)}
+.recovery-empty--warn .recovery-empty__seal{border-color:var(--warn-border);background:var(--warn-bg);color:var(--accent)}
+.recovery-empty--neutral .recovery-empty__seal{border-color:var(--border);background:var(--panel-2);color:var(--muted)}
+.recovery-empty__title{font-size:23px;line-height:1.3;letter-spacing:-.01em;color:var(--text);max-width:34ch;text-wrap:balance}
+.recovery-empty__text{margin:0;color:var(--muted);font-size:15px;line-height:1.55;max-width:58ch}
+.recovery-empty__text strong{color:var(--text)}
+.recovery-empty__text:empty{display:none}
+@media (max-width:860px){
+  .recovery-empty{gap:11px;padding:24px 20px}
+  .recovery-empty__seal{width:64px;height:64px}
+  .recovery-empty__title{font-size:20px}
+  .recovery-empty__text{font-size:14px}
+}
+
+/* Registro vazio: mensagem central, sem card perdido no topo. */
+[data-panel="registro"]{flex:1;min-height:0}
+[data-panel="registro"]>.card{flex:1;display:flex;flex-direction:column;min-height:0}
+#log-empty{margin:auto;text-align:center;max-width:46ch;line-height:1.55}

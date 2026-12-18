@@ -44,6 +44,13 @@ pub struct PendingUpdate {
     installing: AtomicBool,
 }
 
+impl PendingUpdate {
+    /// Download/instalação em andamento (o polling do Estado pausa).
+    pub(crate) fn is_installing(&self) -> bool {
+        self.installing.load(Ordering::SeqCst)
+    }
+}
+
 fn lock_pending(pending: &PendingUpdate) -> MutexGuard<'_, Option<Update>> {
     // Lock envenenado aqui só significaria um panic anterior segurando o
     // mutex; recuperar o conteúdo é melhor que travar o updater para sempre.

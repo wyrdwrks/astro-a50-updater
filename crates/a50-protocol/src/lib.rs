@@ -17,7 +17,7 @@ pub mod versions;
 pub mod writer;
 
 pub use afw::{parse_afw, AfwError, Bins, FirmwarePackage, Targets};
-pub use component::{Component, ComponentSpec, WRITE_ORDER};
+pub use component::{validate_write_selection, Component, ComponentSpec, WRITE_ORDER};
 pub use model::{Model, DETECTION_ORDER};
 pub use report::{
     build_chunk_report, build_report, build_report_with_len, chunk_len_field, from_wire,
@@ -26,7 +26,10 @@ pub use report::{
 };
 pub use session::{Session, SessionError, Transport, TransportError};
 pub use update::{parse_afw_filename, parse_update_xml, LatestFirmware};
-pub use versions::{read_versions, DeviceVersions};
+pub use versions::{
+    decode_battery, decode_headset_status, read_live, read_versions, Battery, DeviceVersions,
+    HeadsetStatus, LiveVersions,
+};
 pub use writer::{write_components, WriteConfig, WriteEvent, WriteOutcome};
 
 pub const VID: u16 = 0x9886;

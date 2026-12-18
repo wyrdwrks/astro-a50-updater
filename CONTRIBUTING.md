@@ -175,10 +175,11 @@ nenhum, nem antes nem depois.
    `scripts/prepare-release.mjs` (`node --test scripts/*.test.mjs`) e em
    seguida o próprio script com a tag: ele valida o formato e os
    limites do MSI (major e minor até 255, patch até 65535; sem
-   pré-release) e grava a versão no campo `version` do
-   `src-tauri/tauri.conf.json`, no título da janela principal
-   (`Astro A50 Updater vX.Y.Z`) e no `<title>` do `index.html` — **só no
-   checkout do runner**, antes do build. Nada é commitado de volta.
+   pré-release) e grava a versão só no campo `version` do
+   `src-tauri/tauri.conf.json` — **só no checkout do runner**, antes do
+   build. Nada é commitado de volta. O título da janela principal e o
+   `<title>` do `index.html` ficam só `Astro A50 Updater`, sem versão; a
+   versão aparece na sidebar e no Sobre, via `getVersion()`.
    Não há disparo manual (`workflow_dispatch`) de propósito: release só
    nasce de tag, e falha transitória se resolve com **Re-run jobs** na
    execução da própria tag.

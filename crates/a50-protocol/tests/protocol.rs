@@ -647,7 +647,7 @@ fn leitura_de_versoes_com_fallback() {
     fallback[0] = 2;
     fallback[2..4].copy_from_slice(&34843u16.to_le_bytes());
     let outcomes = vec![
-        Outcome::Ok(2),
+        Outcome::Raw(byte_resp(0b11)),
         Outcome::Raw(main_version_resp(35155)),
         Outcome::Raw(byte_resp(43)),
         Outcome::SlaveError,
@@ -664,12 +664,132 @@ fn leitura_de_versoes_com_fallback() {
     assert_eq!(versions.base_radio, Some(43));
     assert_eq!(versions.headset_main, Some(34843));
     assert_eq!(versions.headset_radio, Some(0));
-    assert_eq!(versions.battery, Some(87));
+    assert_eq!(
+        versions.battery,
+        Some(Battery {
+            percent: 87,
+            charging: false
+        })
+    );
     assert!(versions.activity_ok && versions.any_ok);
+    assert_eq!(
+        versions.headset_status,
+        Some(HeadsetStatus {
+            docked: true,
+            on: true
+        })
+    );
     assert_eq!(
         session.transport.cmds(),
         vec![0x54, 0x03, 0x55, 0x83, 0xDA, 0xD6, 0x7C]
     );
+}
+
+#[test]
+fn bateria_bit_7_e_carregando_e_percentual_limitado_a_100() {
+    // (byte cru, percentual, carregando): 202/203 são 74%/75% carregando,
+    // não 202%/203%; acima de 100 nos bits de carga limita a 100.
+    for (byte, percent, charging) in [
+        (202u8, 74u32, true),
+        (203, 75, true),
+        (100, 100, false),
+        (228, 100, true),
+        (0, 0, false),
+        (128, 0, true),
+        (255, 100, true),
+    ] {
+        assert_eq!(
+            decode_battery(&byte_resp(byte)),
+            Battery { percent, charging },
+            "byte {byte}"
+        );
+    }
+    let versions = DeviceVersions {
+        battery: Some(Battery {
+            percent: 74,
+            charging: true,
+        }),
+        ..Default::default()
+    };
+    assert!(versions.summary().contains("bateria 74% carregando"));
+}
+
+#[test]
+fn status_do_headset_bits_encaixado_e_ligado() {
+    for (byte, docked, on) in [
+        (0u8, false, false),
+        (0b01, true, false),
+        (0b10, false, true),
+        (0b11, true, true),
+        (0b1111_1100, false, false),
+    ] {
+        let status = decode_headset_status(&byte_resp(byte));
+        assert_eq!(status, HeadsetStatus { docked, on }, "byte {byte:#b}");
+        assert_eq!(status.present(), docked || on);
+    }
+}
+
+#[test]
+fn leitura_leve_do_polling_so_atividade_bateria_e_radio() {
+    // Polling de 1 s: 0x54 status (encaixado, desligado = bit 0),
+    // 0x7c bateria (202 = 74% carregando), 0xd6 rádio do headset.
+    // Nada de versões principais. Encaixado carregando é presença.
+    let outcomes = vec![
+        Outcome::Raw(byte_resp(0b01)),
+        Outcome::Raw(byte_resp(202)),
+        Outcome::Raw(byte_resp(43)),
+    ];
+    let mut session = Session::new(FakeTransport::new(outcomes), read_allowlist());
+    let live = read_live(&mut session, Duration::from_millis(50), &mut |_| {});
+    assert!(live.activity_ok && live.any_ok && live.headset_responding());
+    assert_eq!(
+        live.battery,
+        Some(Battery {
+            percent: 74,
+            charging: true
+        })
+    );
+    assert_eq!(live.headset_radio, Some(43));
+    assert_eq!(session.transport.cmds(), vec![0x54, 0x7C, 0xD6]);
+
+    // Headset desligado fora da base: a base responde status 0 e
+    // bateria/rádio cacheados — presença negativa manda, mesmo com
+    // os valores cacheados presentes na leitura crua.
+    let outcomes = vec![
+        Outcome::Raw(byte_resp(0)),
+        Outcome::Raw(byte_resp(87)),
+        Outcome::Raw(byte_resp(43)),
+    ];
+    let mut session = Session::new(FakeTransport::new(outcomes), read_allowlist());
+    let live = read_live(&mut session, Duration::from_millis(50), &mut |_| {});
+    assert!(live.activity_ok && live.any_ok);
+    assert_eq!(
+        live.headset_status,
+        Some(HeadsetStatus {
+            docked: false,
+            on: false
+        })
+    );
+    assert!(!live.headset_responding());
+
+    // Ligado no sem fio (bit 1, sem encaixe): presente.
+    let outcomes = vec![
+        Outcome::Raw(byte_resp(0b10)),
+        Outcome::Raw(byte_resp(87)),
+        Outcome::Raw(byte_resp(43)),
+    ];
+    let mut session = Session::new(FakeTransport::new(outcomes), read_allowlist());
+    let live = read_live(&mut session, Duration::from_millis(50), &mut |_| {});
+    assert!(live.headset_responding());
+
+    // Sem status (0x54 falhou): cai para bateria/rádio.
+    let outcomes = vec![Outcome::Timeout, Outcome::Timeout, Outcome::Timeout];
+    let mut session = Session::new(FakeTransport::new(outcomes), read_allowlist());
+    let live = read_live(&mut session, Duration::from_millis(50), &mut |_| {});
+    assert_eq!(live.headset_status, None);
+    assert!(!live.headset_responding());
+    assert_eq!(live.battery, None);
+    assert_eq!(live.headset_radio, None);
 }
 
 #[test]
@@ -741,4 +861,31 @@ fn europa_tx_mcu_simulado_pids_do_modelo() {
         vec![0x0014, 0x0015],
         "bootloader/normal do Europa, não do Mimas"
     );
+}
+
+#[test]
+fn sem_headset_so_a_base_pode_ser_gravada() {
+    let base = [Component::TxMcu, Component::TxRadio];
+    let headset = [Component::RxMcu, Component::RxRadio];
+    let misto = [Component::TxRadio, Component::RxRadio];
+
+    // Só base: permitido com headset desconectado ou presença incerta.
+    assert!(validate_write_selection(Model::Mimas, Some(false), &base).is_ok());
+    assert!(validate_write_selection(Model::Mimas, None, &base).is_ok());
+
+    // Headset presente (encaixado ou ligado): tudo permitido.
+    assert!(validate_write_selection(Model::Mimas, Some(true), &headset).is_ok());
+    assert!(validate_write_selection(Model::Mimas, Some(true), &misto).is_ok());
+
+    // Desconectado ou sem confirmação: componente do headset recusa,
+    // mesmo misturado com componente da base (nada grava pela metade
+    // de uma seleção inválida).
+    let err = validate_write_selection(Model::Mimas, Some(false), &headset).unwrap_err();
+    assert!(err.contains("desconectado"), "{err}");
+    assert!(validate_write_selection(Model::Mimas, Some(false), &misto).is_err());
+    assert!(validate_write_selection(Model::Mimas, None, &headset).is_err());
+
+    // Europa: presença não validada em hardware não bloqueia.
+    assert!(validate_write_selection(Model::Europa, Some(false), &headset).is_ok());
+    assert!(validate_write_selection(Model::Europa, None, &misto).is_ok());
 }

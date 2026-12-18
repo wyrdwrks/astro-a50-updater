@@ -57,9 +57,10 @@ jobs:
         shell: bash
         run: node --test scripts/*.test.mjs
 
-      # Grava a versão da tag no tauri.conf.json e nos títulos, só neste
-      # checkout. Tag fora do formato vX.Y.Z (ou dos limites do MSI)
-      # falha aqui, antes de compilar.
+      # Grava a versão da tag só no campo version do tauri.conf.json,
+      # neste checkout (título da janela sem versão). Tag fora do
+      # formato vX.Y.Z (ou dos limites do MSI) falha aqui, antes de
+      # compilar.
       - name: Aplicar versão da tag
         shell: bash
         env:
@@ -85,7 +86,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: Astro A50 Updater ${{ github.ref_name }}
+          releaseName: ${{ github.ref_name }}
           releaseBody: |
             Baixe o instalador NSIS (`.exe`) ou o MSI abaixo.
 

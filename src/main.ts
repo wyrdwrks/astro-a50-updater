@@ -2,6 +2,11 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+import {
+  packageSituation,
+  type PackageDiffSummary,
+} from "./package-situation";
+
 // ---------------------------------------------------------------------------
 // Contrato IPC com o backend Rust (comandos Tauri, serde em camelCase)
 // ---------------------------------------------------------------------------
@@ -19,6 +24,28 @@ interface DeviceState {
   headsetMain: number | null;
   headsetRadio: number | null;
   battery: number | null;
+  batteryCharging: boolean | null;
+  headsetResponding: boolean;
+  headsetDocked: boolean | null;
+  headsetOn: boolean | null;
+  interfaceInfo: string | null;
+  error: string | null;
+}
+
+// Polling leve de 1 s (read_live_state): só o que muda com o aparelho
+// parado; versões principais vêm da última leitura completa.
+interface LiveState {
+  connected: boolean;
+  busy: boolean;
+  model: string | null;
+  modelLabel: string | null;
+  writeAllowed: boolean;
+  headsetRadio: number | null;
+  battery: number | null;
+  batteryCharging: boolean | null;
+  headsetResponding: boolean;
+  headsetDocked: boolean | null;
+  headsetOn: boolean | null;
   interfaceInfo: string | null;
   error: string | null;
 }
@@ -145,6 +172,17 @@ let appUpdateState: AppUpdateState = "idle";
 let appUpdateInfo: AppUpdate | null = null;
 let appUpdateError = "";
 let appUpdateSilentPending = true;
+// Polling de 1 s em todas as telas (ver refreshState/scheduleStatePoll).
+let activeSection = "estado";
+let stateReadInFlight: Promise<void> | null = null;
+let stateReadKind: "full" | "live" | null = null;
+let fullReadQueued = false;
+let pollTimer: number | null = null;
+// Seleções padrão já calculadas para um aparelho conectado: a
+// sincronização preserva as escolhas em vez de recalcular tudo.
+let selectionDefaultsReady = false;
+let pollFailures = 0;
+let headsetFailures = 0;
 
 // ---------------------------------------------------------------------------
 // Atalhos de DOM
@@ -174,10 +212,11 @@ const stateBattery = el<HTMLElement>("state-battery");
 const stateInterface = el<HTMLElement>("state-interface");
 const stateHint = el<HTMLParagraphElement>("state-hint");
 const packageList = el<HTMLDivElement>("package-list");
-const packageSituation = el<HTMLParagraphElement>("package-situation");
+const packageSituationEl = el<HTMLParagraphElement>("package-situation");
 const afwInput = el<HTMLInputElement>("afw-input");
 const afwError = el<HTMLParagraphElement>("afw-error");
 const componentList = el<HTMLDivElement>("component-list");
+const componentsNote = el<HTMLParagraphElement>("components-note");
 const componentsCard = el<HTMLDivElement>("components-card");
 const recoveryIndicationText = el<HTMLSpanElement>("recovery-indication-text");
 const recoveryIndication = el<HTMLParagraphElement>("recovery-indication");
@@ -212,6 +251,13 @@ const btnEuropaCancel = el<HTMLButtonElement>("btn-europa-cancel");
 const btnEuropaContinue = el<HTMLButtonElement>("btn-europa-continue");
 const recoveryWhat = el<HTMLParagraphElement>("recovery-what");
 const recoveryStep2 = el<HTMLLIElement>("recovery-step2");
+const recoveryEmpty = el<HTMLDivElement>("recovery-empty");
+const recoveryEmptyIcon = el<HTMLSpanElement>("recovery-empty-icon");
+const recoveryEmptyTitle = el<HTMLHeadingElement>("recovery-empty-title");
+const recoveryEmptyPurpose = el<HTMLParagraphElement>("recovery-empty-purpose");
+const recoveryEmptyNext = el<HTMLParagraphElement>("recovery-empty-next");
+const recoveryWhatCard = el<HTMLDivElement>("recovery-what-card");
+const recoveryHowCard = el<HTMLDivElement>("recovery-how-card");
 const brandSub = document.querySelector<HTMLElement>(".brand__sub");
 const logEmpty = el<HTMLParagraphElement>("log-empty");
 const navSobre = el<HTMLButtonElement>("nav-sobre");
@@ -233,6 +279,7 @@ const panels = Array.from(document.querySelectorAll<HTMLElement>("[data-panel]")
 
 // Trava de navegação: durante a gravação, fica no Registro.
 function showSection(name: string): void {
+  activeSection = name;
   for (const item of navItems) {
     const active = item.dataset.section === name;
     item.classList.toggle("is-active", active);
@@ -240,6 +287,13 @@ function showSection(name: string): void {
     else item.removeAttribute("aria-current");
   }
   for (const panel of panels) panel.hidden = panel.dataset.panel !== name;
+  // Sincronização contínua: Estado e Atualização relêem completo ao
+  // entrar; as demais telas fazem a leitura leve. O polling de 1 s
+  // segue em qualquer tela (sidebar sempre coerente).
+  if (!writing && !previewMode && deviceState !== null) {
+    const kind = name === "estado" || name === "atualizacao" ? "full" : "live";
+    void refreshState(kind, false).then(() => scheduleStatePoll());
+  }
 }
 for (const item of navItems) {
   item.addEventListener("click", () => {
@@ -273,6 +327,37 @@ function errorText(err: unknown): string {
 
 function isEuropa(): boolean {
   return deviceState?.model === "europa";
+}
+
+function isHeadsetComponent(id: ComponentId): boolean {
+  return id === "rx_mcu" || id === "rx_radio";
+}
+
+// Sem headset, só a base grava: componentes do headset nem aparecem.
+// Europa fica fora — presença não validada em hardware Gen 3.
+function headsetWriteBlockedFor(state: DeviceState | null): boolean {
+  return (
+    state?.connected === true &&
+    state.model === "mimas" &&
+    !state.headsetResponding
+  );
+}
+
+function headsetWriteBlocked(): boolean {
+  return headsetWriteBlockedFor(deviceState);
+}
+
+function visibleComponents(): ComponentDef[] {
+  return headsetWriteBlocked()
+    ? COMPONENTS.filter((c) => !isHeadsetComponent(c.id))
+    : COMPONENTS;
+}
+
+function pruneBlockedHeadsetSelection(): void {
+  if (!headsetWriteBlocked()) return;
+  for (const id of [...selectedComponents]) {
+    if (isHeadsetComponent(id)) selectedComponents.delete(id);
+  }
 }
 
 /** Pacotes do modelo detectado; pacote de outro modelo nunca é oferecido. */
@@ -339,7 +424,17 @@ function renderState(): void {
   if (!s.connected) {
     stateModel.textContent = "Nenhum aparelho encontrado";
     stateHealth.textContent = "Não conseguimos falar com a base pelo USB.";
-    stateNext.textContent = "Confira se a base está ligada ao computador, se a chave está em PC e se o headset está encaixado e ligado. Depois toque em Atualizar.";
+    stateNext.textContent = "Confira se a base está ligada ao computador, se a chave está em PC e se o headset está encaixado e ligado. Esta tela confere de novo a cada segundo.";
+  } else if (!s.headsetResponding) {
+    stateModel.textContent = modelName;
+    stateHealth.textContent =
+      s.headsetRadio === 0
+        ? "A base está conectada, mas o headset está desligado ou fora de alcance — e o rádio dele está em 0."
+        : "A base está conectada, mas o headset está desligado ou fora de alcance.";
+    stateNext.textContent =
+      s.headsetRadio === 0
+        ? "Ligue o headset ou encaixe na base para recuperar o rádio dele. Sem o headset, só a base pode ser gravada."
+        : "Ligue o headset ou encaixe na base para carregar. Esta tela confere de novo a cada segundo.";
   } else if (zeroRadios.length > 0) {
     stateModel.textContent = modelName;
     stateHealth.textContent = `Encontramos um problema: o ${zeroNames.join(" e o ")} está em 0.`;
@@ -361,18 +456,36 @@ function renderState(): void {
   );
   setHealthChip(
     stateHeadsetHealth,
-    !s.connected ? "Não encontrado" : s.headsetRadio === 0 ? "Precisa de recuperação" : "Funcionando",
-    !s.connected || s.headsetRadio === 0 ? "warn" : "ok",
+    !s.connected
+      ? "Não encontrado"
+      : !s.headsetResponding
+        ? "Desconectado"
+        : s.headsetRadio === 0
+          ? "Precisa de recuperação"
+          : "Funcionando",
+    !s.connected || !s.headsetResponding || s.headsetRadio === 0 ? "warn" : "ok",
   );
 
-  stateBattery.textContent = s.battery === null ? "—" : `${s.battery}%`;
-  stateBatteryFill.style.width = s.battery === null ? "0%" : `${Math.max(0, Math.min(100, s.battery))}%`;
-  stateBatteryFill.classList.toggle("is-low", s.battery !== null && s.battery <= 20);
-  stateBatteryHelp.textContent = s.battery === null
-    ? "Não foi possível verificar a carga."
-    : s.battery <= 20
-      ? "Carga baixa. Deixe o headset encaixado na base para carregar."
-      : "Carga suficiente para usar e atualizar.";
+  // Clamp defensivo: a tela nunca mostra mais de 100%.
+  const battery =
+    s.battery === null || !s.headsetResponding
+      ? null
+      : Math.max(0, Math.min(100, s.battery));
+  const charging = s.batteryCharging === true;
+  stateBattery.textContent = battery === null ? "—" : `${battery}%`;
+  stateBatteryFill.style.width = battery === null ? "0%" : `${battery}%`;
+  stateBatteryFill.classList.toggle("is-low", battery !== null && battery <= 20 && !charging);
+  stateBatteryHelp.textContent = battery === null
+    ? s.connected && !s.headsetResponding
+      ? "Headset desconectado. Ligue o headset ou encaixe na base para ver a carga."
+      : "Não foi possível verificar a carga."
+    : battery <= 20
+      ? charging
+        ? "Carga baixa, mas já está carregando na base."
+        : "Carga baixa. Deixe o headset encaixado na base para carregar."
+      : charging
+        ? "Carregando na base."
+        : "Carga suficiente para usar e atualizar.";
 
   // Path HID é longo: resumo na tela, texto integral no title.
   const info = s.interfaceInfo ?? "";
@@ -393,6 +506,28 @@ function renderState(): void {
   if (brandSub) brandSub.textContent = isEuropa ? "Gen 3" : "Gen 4";
   sideBase.textContent = fmtVersion(s.baseMain, s.baseRadio);
   sideHeadset.textContent = fmtVersion(s.headsetMain, s.headsetRadio);
+  if (!writing && s.connected && !s.headsetResponding) {
+    sideDot.className = "dot is-busy";
+    sideStatusText.textContent = "Base conectada · headset desligado";
+  } else if (!writing && s.connected) {
+    sideDot.className = "dot is-ok";
+    sideStatusText.textContent = "Aparelho conectado";
+  }
+  // Selo do hero coerente com a presença: base sem headset não é
+  // "aparelho conectado" verde.
+  if (!writing) {
+    if (s.connected && s.headsetResponding) {
+      stateStatus.className = "connection-pill connection-pill--ok";
+      stateStatusText.textContent = "Aparelho conectado";
+    } else if (s.connected) {
+      stateStatus.className = "connection-pill connection-pill--busy";
+      stateStatusText.textContent = "Base conectada";
+    } else {
+      stateStatus.className = "connection-pill connection-pill--error";
+      stateStatusText.textContent = "Aparelho não encontrado";
+    }
+    stateStatus.title = stateStatusText.textContent;
+  }
   recoveryWhat.innerHTML = isEuropa
     ? "Ela grava <strong>só o(s) rádio(s) em 0</strong>, com o firmware oficial " +
       "Ozmo v42 do pacote Europa. Os demais componentes não são tocados. " +
@@ -413,12 +548,21 @@ function renderState(): void {
   stateHint.hidden = true;
 }
 
-function zeroRadioComponents(s: DeviceState | null): ComponentId[] {
+// Rádios em 0 conhecidos (inclui o do headset desligado, de leitura
+// anterior): serve para avisar, não para oferecer gravação.
+function knownZeroRadioComponents(s: DeviceState | null): ComponentId[] {
   if (!s?.connected) return [];
   const zero: ComponentId[] = [];
   if (s.baseRadio === 0) zero.push("tx_radio");
   if (s.headsetRadio === 0) zero.push("rx_radio");
   return zero;
+}
+
+// Rádios em 0 graváveis agora: sem headset, só o da base.
+function zeroRadioComponents(s: DeviceState | null): ComponentId[] {
+  return knownZeroRadioComponents(s).filter(
+    (id) => !(id === "rx_radio" && headsetWriteBlocked()),
+  );
 }
 
 function recoveryPackageId(): PackageId {
@@ -439,23 +583,135 @@ function recoveryWriteLabel(zero: ComponentId[]): string {
     : "Gravar rádio do headset";
 }
 
+// Estado vazio da Recuperação: sem rádio gravável em 0, os cards de
+// ação somem e o status ocupa o centro da tela. "Tudo certo" só com
+// base e headset respondendo; desconectado/bloqueado têm selo próprio.
+const RECOVERY_EMPTY_ICONS = {
+  ok: '<svg viewBox="0 0 24 24" width="34" height="34"><path d="M5 12.5l4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  warn: '<svg viewBox="0 0 24 24" width="34" height="34"><path d="M12 4L21 20H3z" stroke="currentColor" stroke-width="2" fill="none" stroke-linejoin="round"/><path d="M12 10v4.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="17.2" r="1.2" fill="currentColor"/></svg>',
+  neutral:
+    '<svg viewBox="0 0 24 24" width="34" height="34"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 7.5V12l3 2" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+} as const;
+
+const RECOVERY_PURPOSE =
+  "Esta tela é para quando uma atualização trava e um rádio passa a ler 0: " +
+  "a recuperação grava <strong>só o rádio afetado</strong>, com o firmware " +
+  "oficial, sem tocar nos demais componentes.";
+const RECOVERY_HARD_RESET =
+  "Se o headset não responder, faça o <strong>hard reset</strong>: tire o " +
+  "headset da base e segure <strong>Game + Dolby por 30 segundos</strong>. " +
+  "Depois encaixe de novo e confira o estado.";
+
+function showRecoveryEmpty(
+  kind: keyof typeof RECOVERY_EMPTY_ICONS,
+  title: string,
+  purpose: string,
+  next: string,
+): void {
+  // Idempotente: re-render com o mesmo conteúdo não mexe no aria-live.
+  const unchanged =
+    !recoveryEmpty.hidden &&
+    recoveryEmpty.classList.contains(`recovery-empty--${kind}`) &&
+    recoveryEmptyTitle.textContent === title &&
+    recoveryEmptyPurpose.innerHTML === purpose &&
+    recoveryEmptyNext.innerHTML === next;
+  if (!unchanged) {
+    recoveryEmpty.className = `card recovery-empty recovery-empty--${kind}`;
+    recoveryEmptyIcon.innerHTML = RECOVERY_EMPTY_ICONS[kind];
+    recoveryEmptyTitle.textContent = title;
+    recoveryEmptyPurpose.innerHTML = purpose;
+    recoveryEmptyNext.innerHTML = next;
+  }
+  recoveryEmpty.hidden = false;
+  recoveryWhatCard.hidden = true;
+  recoveryHowCard.hidden = true;
+  btnRecoveryWrite.hidden = true;
+}
+
 // Recuperação grava direto daqui; sem rádio em 0, nada é oferecido.
 function renderRecovery(): void {
   const zero = zeroRadioComponents(deviceState);
+  const headsetZeroBlocked =
+    headsetWriteBlocked() &&
+    knownZeroRadioComponents(deviceState).includes("rx_radio");
   btnRecoveryWrite.textContent = recoveryWriteLabel(zero);
   if (!deviceState?.connected) {
-    btnRecoveryWrite.hidden = true;
-    recoveryStatus.textContent = previewMode
-      ? "Abra o aplicativo compilado e conecte o aparelho para verificar se algum rádio precisa de recuperação."
-      : "Conecte o aparelho para verificar se algum rádio precisa de recuperação.";
+    if (deviceState === null && !previewMode) {
+      recoveryStatus.textContent = "Verificando o aparelho…";
+      showRecoveryEmpty(
+        "neutral",
+        "Verificando o aparelho…",
+        "Estamos lendo a base e o headset para saber se algum rádio está em 0.",
+        RECOVERY_PURPOSE,
+      );
+    } else if (previewMode) {
+      recoveryStatus.textContent =
+        "Abra o aplicativo compilado e conecte o aparelho para verificar se algum rádio precisa de recuperação.";
+      showRecoveryEmpty(
+        "neutral",
+        "Aparelho não verificado",
+        "Abra o aplicativo compilado e conecte o aparelho para verificar se algum rádio precisa de recuperação.",
+        RECOVERY_PURPOSE,
+      );
+    } else {
+      recoveryStatus.textContent =
+        "Conecte o aparelho para verificar se algum rádio precisa de recuperação.";
+      showRecoveryEmpty(
+        "neutral",
+        "Aparelho não conectado",
+        "Conecte o aparelho para verificar se algum rádio precisa de recuperação. " +
+          "Confira o cabo USB e a chave da base em PC.",
+        RECOVERY_PURPOSE,
+      );
+    }
     return;
   }
   if (zero.length === 0) {
-    btnRecoveryWrite.hidden = true;
-    recoveryStatus.textContent =
-      "Nenhum rádio está em 0. Nada precisa de recuperação.";
+    if (writing) {
+      recoveryStatus.textContent = "Gravando. Acompanhe no Registro.";
+      showRecoveryEmpty(
+        "neutral",
+        "Gravando…",
+        "Acompanhe o progresso no Registro e não desconecte nada até terminar.",
+        "",
+      );
+    } else if (headsetZeroBlocked) {
+      recoveryStatus.textContent =
+        "O rádio do headset está em 0, mas o headset está desconectado. " +
+        "Ligue o headset ou encaixe na base para recuperar; sem ele, só a base pode ser gravada.";
+      showRecoveryEmpty(
+        "warn",
+        "O rádio do headset está em 0, mas o headset está desconectado.",
+        "Ligue o headset ou encaixe na base para recuperar o rádio dele; " +
+          "sem o headset, só a base pode ser gravada.",
+        RECOVERY_HARD_RESET,
+      );
+    } else if (!deviceState.headsetResponding) {
+      recoveryStatus.textContent =
+        "O headset está desconectado. Ligue o headset ou encaixe na base " +
+        "para verificar o rádio dele.";
+      showRecoveryEmpty(
+        "warn",
+        "Headset desconectado",
+        "A base está conectada, mas o headset está desligado ou fora de " +
+          "alcance, então não dá para confirmar o rádio dele. Ligue o " +
+          "headset ou encaixe na base e confira de novo.",
+        RECOVERY_HARD_RESET,
+      );
+    } else {
+      recoveryStatus.textContent = "Nenhum rádio está em 0. Nada precisa de recuperação.";
+      showRecoveryEmpty(
+        "ok",
+        "Nenhum rádio está em 0. Nada precisa de recuperação.",
+        RECOVERY_PURPOSE,
+        `<strong>Agora você não precisa fazer nada.</strong> ${RECOVERY_HARD_RESET}`,
+      );
+    }
     return;
   }
+  recoveryEmpty.hidden = true;
+  recoveryWhatCard.hidden = false;
+  recoveryHowCard.hidden = false;
   btnRecoveryWrite.hidden = false;
   const ready = recoveryPackageReady();
   btnRecoveryWrite.disabled =
@@ -468,7 +724,10 @@ function renderRecovery(): void {
         ? "Buscando o pacote oficial de recuperação…"
         : "O pacote oficial de recuperação ainda não foi conferido. Verifique a conexão e toque em Atualizar na tela Estado."
       : `Será gravado só ${zero.length > 1 ? "os rádios em 0" : "o rádio em 0"}, ` +
-        `com o pacote ${isEuropa() ? "oficial Europa (Atual online)" : "2019"}.`;
+        `com o pacote ${isEuropa() ? "oficial Europa (Atual online)" : "2019"}.` +
+        (headsetZeroBlocked
+          ? " O rádio do headset também está em 0, mas só poderá ser recuperado com o headset ligado ou encaixado."
+          : "");
 }
 
 // Prepara a recuperação: pacote do modelo, só o(s) rádio(s) em 0.
@@ -485,6 +744,7 @@ function prepareRecovery(): void {
 
 function prepareRecoverySelection(): void {
   const zero = zeroRadioComponents(deviceState);
+  selectionDefaultsReady = deviceState?.connected === true;
   selectedComponents.clear();
   for (const id of zero) selectedComponents.add(id);
   renderPackages();
@@ -502,6 +762,10 @@ function maybeAutoOpenRecovery(): void {
     recoveryAutoArmed = true;
     return;
   }
+  // Polling roda em todas as telas, mas nunca puxa a navegação:
+  // fora de Estado/Recuperação, o episódio fica armado para quando
+  // o usuário voltar à tela Estado.
+  if (activeSection !== "estado" && activeSection !== "recuperacao") return;
   if (!recoveryAutoArmed) return;
   recoveryAutoArmed = false;
   prepareRecovery();
@@ -538,6 +802,29 @@ function packageDiffCount(pkg: FirmwarePackage): number | null {
   return diffs;
 }
 
+function packageDiffSummary(pkg: FirmwarePackage): PackageDiffSummary {
+  const summary: PackageDiffSummary = {
+    baseDiff: 0,
+    baseUnknown: 0,
+    headsetDiff: 0,
+    headsetUnknown: 0,
+  };
+  if (!deviceState?.connected) return summary;
+  for (const def of COMPONENTS) {
+    const current = def.current(deviceState);
+    const target = def.target(pkg.targets);
+    const headset = isHeadsetComponent(def.id);
+    if (current === null || target === null) {
+      if (headset) summary.headsetUnknown += 1;
+      else summary.baseUnknown += 1;
+    } else if (current !== target) {
+      if (headset) summary.headsetDiff += 1;
+      else summary.baseDiff += 1;
+    }
+  }
+  return summary;
+}
+
 function installedPackage(): FirmwarePackage | null {
   const visible = visiblePackages();
   // Empate .afw x online: online vence (diz se está na versão mais recente).
@@ -548,61 +835,55 @@ function installedPackage(): FirmwarePackage | null {
   );
 }
 
-// Frase acima dos pacotes: próximo passo (o selo no card diz qual está instalado).
+// Frase acima dos pacotes: firmware atual x pacote selecionado,
+// sem misturar as duas comparações (lógica pura em package-situation).
 function renderPackageSituation(): void {
   const visible = visiblePackages();
   const online = visible.find((pkg) => pkg.id === "online") ?? null;
   const installed = installedPackage();
-  let kind: "ok" | "warn" | "" = "";
-  let html: string;
+  const selected = selectedPackage();
+  const result = packageSituation({
+    connected: deviceState?.connected === true,
+    previewMode,
+    headsetBlocked: headsetWriteBlocked(),
+    headsetResponding: deviceState?.headsetResponding === true,
+    zeroWritable: zeroRadioComponents(deviceState).length,
+    zeroBlockedHeadset:
+      headsetWriteBlocked() &&
+      knownZeroRadioComponents(deviceState).includes("rx_radio"),
+    onlineFetchState,
+    selectedId: selected.id,
+    selectedLabel: selected.label,
+    selectedDiff: packageDiffSummary(selected),
+    onlineDiff: online ? packageDiffSummary(online) : null,
+    installedId: installed?.id ?? null,
+    installedLabel: installed?.label ?? null,
+  });
+  packageSituationEl.className =
+    "package-situation" + (result.kind ? ` package-situation--${result.kind}` : "");
+  packageSituationEl.innerHTML = result.html;
+}
 
-  if (!deviceState?.connected) {
-    html = previewMode
-      ? "<strong>Aparelho não verificado.</strong> Abra o aplicativo compilado para saber se ele já está atualizado."
-      : "<strong>Conecte o aparelho</strong> para saber se ele já está atualizado.";
-  } else if (installed?.id === "online") {
-    kind = "ok";
-    html =
-      "<strong>Seu aparelho já está atualizado.</strong> " +
-      "Ele está com o pacote Atual (online); não precisa gravar nada.";
-  } else if (installed) {
-    kind = online ? "warn" : "ok";
-    html =
-      `<strong>Seu aparelho está com o pacote ${installed.label}.</strong> ` +
-      (online
-        ? selectedPackageId === "online"
-          ? "Para ficar no firmware atual, grave os componentes marcados abaixo."
-          : "Para ficar no firmware atual, selecione Atual (online) e grave os componentes marcados."
-        : "Sem o pacote atual online, não dá para confirmar se há uma versão mais nova.");
-  } else if (zeroRadioComponents(deviceState).length > 0) {
-    kind = "warn";
-    html =
-      "<strong>Seu aparelho não está atualizado:</strong> há rádio em 0. " +
-      "Use a Recuperação para corrigir só o rádio afetado.";
-  } else if (online) {
-    const diffs = packageDiffCount(online) ?? 0;
-    kind = "warn";
-    html =
-      "<strong>Seu aparelho ainda não está no firmware atual.</strong> " +
-      `${diffs} componente(s) difere(m) do Atual (online). Para atualizar, ` +
-      (selectedPackageId === "online"
-        ? "grave os componentes marcados abaixo."
-        : "selecione Atual (online) e grave os componentes marcados.");
-  } else if (onlineFetchState === "loading" || onlineFetchState === "idle") {
-    html = "<strong>Conferindo se seu aparelho já está atualizado…</strong>";
-  } else {
-    kind = "warn";
-    html =
-      "<strong>Não deu para confirmar se está atualizado.</strong> " +
-      "O aparelho não bate integralmente com nenhum pacote mostrado e o firmware atual online não pôde ser conferido.";
+// Reconstruir a lista no polling não pode roubar o foco de quem
+// está navegando por teclado nos pacotes/componentes.
+function focusedInputKey(container: HTMLElement): string | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLInputElement) || !container.contains(active)) {
+    return null;
   }
+  return active.dataset.focusKey ?? null;
+}
 
-  packageSituation.className =
-    "package-situation" + (kind ? ` package-situation--${kind}` : "");
-  packageSituation.innerHTML = html;
+function restoreInputFocus(container: HTMLElement, key: string | null): void {
+  if (!key) return;
+  const next = container.querySelector<HTMLInputElement>(
+    `input[data-focus-key="${key}"]`,
+  );
+  if (next && !next.disabled) next.focus({ preventScroll: true });
 }
 
 function renderPackages(): void {
+  const focusKey = focusedInputKey(packageList);
   renderPackageSituation();
   packageList.innerHTML = "";
   for (const pkg of visiblePackages()) {
@@ -617,6 +898,7 @@ function renderPackages(): void {
     radio.type = "radio";
     radio.name = "package";
     radio.value = pkg.id;
+    radio.dataset.focusKey = `package-${pkg.id}`;
     radio.checked = pkg.id === selectedPackageId;
     radio.disabled = writing;
     radio.addEventListener("change", () => {
@@ -653,6 +935,7 @@ function renderPackages(): void {
     }
     packageList.append(label);
   }
+  restoreInputFocus(packageList, focusKey);
 }
 
 // ---------------------------------------------------------------------------
@@ -661,9 +944,23 @@ function renderPackages(): void {
 
 function recalcDefaultComponents(): void {
   selectedComponents.clear();
+  selectionDefaultsReady = deviceState?.connected === true;
   if (!deviceState || !deviceState.connected) return;
   const targets = selectedPackage().targets;
+  for (const def of visibleComponents()) {
+    const current = def.current(deviceState);
+    const target = def.target(targets);
+    if (current !== null && target !== null && current !== target) {
+      selectedComponents.add(def.id);
+    }
+  }
+}
+
+function addNewlyAvailableHeadsetComponents(): void {
+  if (!deviceState?.connected || headsetWriteBlocked()) return;
+  const targets = selectedPackage().targets;
   for (const def of COMPONENTS) {
+    if (!isHeadsetComponent(def.id)) continue;
     const current = def.current(deviceState);
     const target = def.target(targets);
     if (current !== null && target !== null && current !== target) {
@@ -673,16 +970,24 @@ function recalcDefaultComponents(): void {
 }
 
 function renderComponents(): void {
+  const focusKey = focusedInputKey(componentList);
+  pruneBlockedHeadsetSelection();
   componentList.innerHTML = "";
   const targets = selectedPackage().targets;
-  const anyDiffers = COMPONENTS.some((def) => {
+  const visible = visibleComponents();
+  const anyDiffers = visible.some((def) => {
     const current = deviceState ? def.current(deviceState) : null;
     const target = def.target(targets);
     return current !== null && target !== null && current !== target;
   });
-  // Sem diferenças, a seção some.
+  // Sem diferenças graváveis, a seção some (ex.: só o headset difere
+  // e ele está desconectado — a frase acima dos pacotes explica).
   componentsCard.hidden = !anyDiffers;
-  for (const def of COMPONENTS) {
+  componentsNote.hidden = !headsetWriteBlocked();
+  componentsNote.textContent = headsetWriteBlocked()
+    ? "Headset desconectado: só os componentes da base aparecem. Ligue o headset ou encaixe na base para atualizar o headset."
+    : "";
+  for (const def of visible) {
     const current = deviceState ? def.current(deviceState) : null;
     const target = def.target(targets);
     const differs = current !== null && target !== null && current !== target;
@@ -693,6 +998,7 @@ function renderComponents(): void {
 
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
+    checkbox.dataset.focusKey = `component-${def.id}`;
     checkbox.checked = !same && selectedComponents.has(def.id);
     checkbox.disabled = writing || same;
     checkbox.addEventListener("change", () => {
@@ -727,11 +1033,13 @@ function renderComponents(): void {
     row.append(versions);
     componentList.append(row);
   }
+  restoreInputFocus(componentList, focusKey);
 }
 
 function renderWriteSummary(): void {
   const pkg = selectedPackage();
-  const writable = COMPONENTS.filter((c) => {
+  pruneBlockedHeadsetSelection();
+  const writable = visibleComponents().filter((c) => {
     if (!selectedComponents.has(c.id)) return false;
     const current = deviceState ? c.current(deviceState) : null;
     const target = c.target(pkg.targets);
@@ -760,6 +1068,7 @@ function renderWriteSummary(): void {
 
 function setWritingUi(active: boolean): void {
   writing = active;
+  if (active) stopStatePoll();
   btnRead.disabled = active;
   afwInput.disabled = active;
   btnStop.hidden = !active;
@@ -775,23 +1084,111 @@ function setWritingUi(active: boolean): void {
   renderAppUpdate();
   // Checagem silenciosa adiada enquanto gravava: roda ao terminar.
   if (!active && appUpdateSilentPending) void checkAppUpdate(true);
+  if (!active) scheduleStatePoll();
 }
 
 // ---------------------------------------------------------------------------
-// Leitura do estado e dos pacotes
+// Leitura do estado (completa e polling leve de 1 s) e dos pacotes
 // ---------------------------------------------------------------------------
 
+// Falhas seguidas toleradas antes de marcar desconectado/sem headset:
+// um timeout isolado (reenumeração USB, sem fio ocupado) não derruba
+// a tela; ~3 s de falha contínua, sim.
+const POLL_FAILURE_TOLERANCE = 3;
+
+function pollAllowed(): boolean {
+  return (
+    document.visibilityState === "visible" &&
+    modalBackdrop.hidden &&
+    europaModalBackdrop.hidden &&
+    !writing &&
+    appUpdateState !== "downloading" &&
+    !previewMode &&
+    deviceState !== null
+  );
+}
+
+function stopStatePoll(): void {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+// Agenda a próxima leitura leve ~1 s após o início da anterior (sem
+// empilhar: o timer só nasce com a leitura anterior concluída).
+function scheduleStatePoll(delayMs = 1000): void {
+  stopStatePoll();
+  if (!pollAllowed()) return;
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null;
+    if (!pollAllowed()) return;
+    const started = performance.now();
+    void refreshState("live", false).then(() => {
+      scheduleStatePoll(Math.max(0, 1000 - (performance.now() - started)));
+    });
+  }, delayMs);
+}
+
+// Leitura única por vez: pedido completo durante uma leve entra na
+// fila e roda logo depois; os demais reaproveitam a em andamento.
+function refreshState(kind: "full" | "live", manual: boolean): Promise<void> {
+  if (writing && kind === "live") return Promise.resolve();
+  if (stateReadInFlight) {
+    // Completa só entra na fila atrás de uma leve; atrás de outra
+    // completa seria reler à toa.
+    if (kind === "full" && stateReadKind === "live") fullReadQueued = true;
+    return stateReadInFlight;
+  }
+  stateReadInFlight = (async () => {
+    let next: "full" | "live" = kind;
+    let nextManual = manual;
+    for (;;) {
+      fullReadQueued = false;
+      stateReadKind = next;
+      if (next === "full") await readFullState(nextManual);
+      else await readLiveState();
+      if (!fullReadQueued || writing) break;
+      next = "full";
+      nextManual = false;
+    }
+  })().finally(() => {
+    stateReadInFlight = null;
+    stateReadKind = null;
+  });
+  return stateReadInFlight;
+}
+
 async function readState(manual: boolean): Promise<void> {
+  await refreshState("full", manual);
+  scheduleStatePoll();
+}
+
+async function readFullState(manual: boolean): Promise<void> {
   if (writing) return;
-  setStatus("Verificando", "busy");
-  btnRead.disabled = true;
+  // "Verificando" só na abertura e no clique: reler ao entrar na tela
+  // não pode piscar o selo a cada navegação.
+  const showBusy = manual || deviceState === null;
+  if (showBusy) setStatus("Verificando", "busy");
+  // Assinatura sem bateria: carga mudando não reseta seleções.
+  const relevant = (d: DeviceState | null) =>
+    d &&
+    JSON.stringify([
+      d.connected, d.model, d.baseMain, d.baseRadio,
+      d.headsetMain, d.headsetRadio, d.headsetResponding, d.headsetDocked, d.headsetOn, d.interfaceInfo,
+    ]);
+  const prevSignature = relevant(deviceState);
+  const prevState = deviceState;
   try {
     const state = await invoke<DeviceState>("read_state");
     deviceState = state;
     previewMode = false;
     previewBanner.hidden = true;
+    pollFailures = 0;
+    headsetFailures = 0;
     if (state.connected) {
       setStatus("Aparelho conectado", "ok");
+      stateHint.hidden = true;
     } else {
       setStatus(
         state.error
@@ -802,7 +1199,7 @@ async function readState(manual: boolean): Promise<void> {
       stateHint.hidden = false;
       stateHint.textContent =
         "Confira: base ligada no USB, chave da base em PC, headset encaixado e ligado, " +
-        "e o ASTRO Command Center fechado. Depois clique em “Atualizar”.";
+        "e o ASTRO Command Center fechado. Esta tela confere de novo a cada segundo.";
     }
   } catch (err) {
     // Fora do Tauri (navegador) o invoke falha: entra em modo preview.
@@ -814,12 +1211,32 @@ async function readState(manual: boolean): Promise<void> {
       setStatus(`Falha ao ler o aparelho: ${errorText(err)}`, "error");
     }
   } finally {
-    btnRead.disabled = writing;
     renderState();
-    renderPackages();
-    recalcDefaultComponents();
-    renderComponents();
-    renderWriteSummary();
+    // Sem mudança no aparelho, não reconstruir pacotes/componentes.
+    // Com mudança, preservar pacote e seleções do usuário: só
+    // recalcular padrões na primeira conexão/troca de modelo, e
+    // remarcar o headset quando ele volta a ficar disponível.
+    if (relevant(deviceState) !== prevSignature) {
+      const modelChanged =
+        prevState?.connected === true &&
+        deviceState?.connected === true &&
+        prevState.model !== deviceState.model;
+      if (deviceState?.connected && (!selectionDefaultsReady || modelChanged)) {
+        recalcDefaultComponents();
+      } else if (
+        !headsetWriteBlocked() &&
+        (headsetWriteBlockedFor(prevState) ||
+          // O polling leve detecta a volta antes da versão principal;
+          // é esta leitura completa que traz o dado para marcar.
+          (prevState?.headsetMain == null &&
+            deviceState?.headsetMain != null))
+      ) {
+        addNewlyAvailableHeadsetComponents();
+      }
+      renderPackages();
+      renderComponents();
+      renderWriteSummary();
+    }
     maybeAutoOpenRecovery();
     const model = deviceState?.model ?? null;
     if (model && model !== lastKnownModel) {
@@ -828,6 +1245,133 @@ async function readState(manual: boolean): Promise<void> {
       void fetchLatestFirmware();
     }
   }
+}
+
+// Polling leve: mescla no estado conhecido sem reconstruir a tela.
+// Só re-renderiza se algo visível mudou (sem piscar nem anunciar de
+// novo no aria-live a cada segundo).
+async function readLiveState(): Promise<void> {
+  if (!pollAllowed()) return;
+  let live: LiveState;
+  try {
+    live = await invoke<LiveState>("read_live_state");
+  } catch {
+    registerPollFailure(null);
+    return;
+  }
+  if (live.busy) return; // gravando/instalando: pausa, não é falha
+  if (!live.connected) {
+    registerPollFailure(live);
+    return;
+  }
+  pollFailures = 0;
+  const prev = deviceState;
+  if (!prev) return;
+
+  // Headset parou de responder: tolera falhas seguidas antes de
+  // apagar bateria/carregando da tela. Mas presença negativa
+  // confirmada pela base (desligado e fora da base) vale na hora:
+  // bateria/rádio cacheados não seguram o estado antigo.
+  const presenceConfirmedOff =
+    live.headsetDocked === false && live.headsetOn === false;
+  if (!live.headsetResponding && prev.headsetResponding && !presenceConfirmedOff) {
+    headsetFailures += 1;
+    if (headsetFailures < POLL_FAILURE_TOLERANCE) return;
+  } else {
+    headsetFailures = 0;
+  }
+
+  const merged: DeviceState = {
+    ...prev,
+    connected: true,
+    model: live.model,
+    modelLabel: live.modelLabel,
+    writeAllowed: live.writeAllowed,
+    headsetRadio: live.headsetRadio ?? prev.headsetRadio,
+    battery: live.headsetResponding ? (live.battery ?? prev.battery) : null,
+    batteryCharging: live.headsetResponding
+      ? (live.batteryCharging ?? prev.batteryCharging)
+      : null,
+    headsetResponding: live.headsetResponding,
+    headsetDocked: live.headsetDocked,
+    headsetOn: live.headsetOn,
+    interfaceInfo: live.interfaceInfo,
+    error: null,
+  };
+  const changed = JSON.stringify(merged) !== JSON.stringify(prev);
+  deviceState = merged;
+  if (changed) {
+    if (!prev.connected) setStatus("Aparelho conectado", "ok");
+    stateHint.hidden = true;
+    renderState();
+    // Pacotes/componentes só dependem de conexão/modelo/rádio/presença.
+    if (
+      !prev.connected ||
+      prev.model !== merged.model ||
+      prev.headsetRadio !== merged.headsetRadio ||
+      prev.headsetResponding !== merged.headsetResponding
+    ) {
+      if (headsetWriteBlockedFor(prev) && !headsetWriteBlocked()) {
+        addNewlyAvailableHeadsetComponents();
+      }
+      renderPackages();
+      renderComponents();
+      renderWriteSummary();
+    }
+  }
+
+  // Reconectou, trocou de modelo/interface, headset voltou ou rádio
+  // mudou: leitura completa para versões principais frescas.
+  if (
+    !prev.connected ||
+    prev.model !== merged.model ||
+    prev.interfaceInfo !== merged.interfaceInfo ||
+    (!prev.headsetResponding && merged.headsetResponding) ||
+    (live.headsetRadio !== null && live.headsetRadio !== prev.headsetRadio)
+  ) {
+    fullReadQueued = true;
+  } else if (changed) {
+    maybeAutoOpenRecovery();
+  }
+}
+
+function registerPollFailure(live: LiveState | null): void {
+  pollFailures += 1;
+  const prev = deviceState;
+  // Mantém o último estado conhecido durante a tolerância.
+  if (prev?.connected && pollFailures < POLL_FAILURE_TOLERANCE) return;
+  if (!prev || !prev.connected) return; // já exibido como desconectado
+  deviceState = {
+    connected: false,
+    model: null,
+    modelLabel: null,
+    writeAllowed: false,
+    baseMain: null,
+    baseRadio: null,
+    headsetMain: null,
+    headsetRadio: null,
+    battery: null,
+    batteryCharging: null,
+    headsetResponding: false,
+    headsetDocked: null,
+    headsetOn: null,
+    interfaceInfo: live?.interfaceInfo ?? null,
+    error: live?.error ?? "falha ao ler o aparelho",
+  };
+  setStatus(
+    live?.error
+      ? `Aparelho não encontrado: ${live.error}`
+      : "Aparelho não encontrado.",
+    "error",
+  );
+  stateHint.hidden = false;
+  stateHint.textContent =
+    "Confira: base ligada no USB, chave da base em PC, headset encaixado e ligado, " +
+    "e o ASTRO Command Center fechado. Esta tela confere de novo a cada segundo.";
+  renderState();
+  renderPackages();
+  renderComponents();
+  renderWriteSummary();
 }
 
 async function loadPackages(): Promise<void> {
@@ -935,6 +1479,7 @@ async function handleAfwFile(file: File): Promise<void> {
 
 const progressRows = new Map<ComponentId, {
   fill: HTMLDivElement;
+  bar: HTMLDivElement;
   detail: HTMLSpanElement;
   row: HTMLDivElement;
 }>();
@@ -957,12 +1502,17 @@ function buildProgressRows(components: ComponentId[]): void {
     head.append(name, detail);
     const bar = document.createElement("div");
     bar.className = "progress-bar";
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-label", `Progresso de ${def.name}`);
+    bar.setAttribute("aria-valuemin", "0");
+    bar.setAttribute("aria-valuemax", "100");
+    bar.setAttribute("aria-valuenow", "0");
     const fill = document.createElement("div");
     fill.className = "progress-bar__fill";
     bar.append(fill);
     row.append(head, bar);
     progressList.append(row);
-    progressRows.set(id, { fill, detail, row });
+    progressRows.set(id, { fill, bar, detail, row });
   }
 }
 
@@ -992,6 +1542,7 @@ async function registerWriteEvents(): Promise<void> {
       if (!entry) return;
       const percent = Math.max(0, Math.min(100, p.percent));
       entry.fill.style.width = `${percent}%`;
+      entry.bar.setAttribute("aria-valuenow", String(Math.round(percent)));
       const chunks =
         p.chunks > 0 ? ` · bloco ${p.chunk}/${p.chunks}` : "";
       entry.detail.textContent =
@@ -1050,9 +1601,10 @@ async function handleFinished(finished: WriteFinished): Promise<void> {
 }
 
 async function startWrite(): Promise<void> {
-  const components = COMPONENTS.filter((c) =>
-    selectedComponents.has(c.id),
-  ).map((c) => c.id);
+  pruneBlockedHeadsetSelection();
+  const components = visibleComponents()
+    .filter((c) => selectedComponents.has(c.id))
+    .map((c) => c.id);
   if (components.length === 0) return;
 
   resultEl.hidden = true;
@@ -1062,6 +1614,9 @@ async function startWrite(): Promise<void> {
   buildProgressRows(components);
   stopRequested = false;
   setWritingUi(true);
+  // Polling/leitura em andamento termina antes de abrir p/ gravar
+  // (o backend também serializa o acesso HID).
+  if (stateReadInFlight) await stateReadInFlight;
   appendLog(
     `Iniciando gravação do pacote ${selectedPackage().label}: ${components.join(", ")}.`,
   );
@@ -1095,8 +1650,11 @@ async function startWrite(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function openConfirmation(): void {
+  stopStatePoll();
   const pkg = selectedPackage();
-  const items = COMPONENTS.filter((c) => selectedComponents.has(c.id))
+  pruneBlockedHeadsetSelection();
+  const items = visibleComponents()
+    .filter((c) => selectedComponents.has(c.id))
     .map((c) => {
       const current = deviceState ? c.current(deviceState) : null;
       const target = c.target(pkg.targets);
@@ -1120,6 +1678,7 @@ let confirmationReturnFocus: HTMLButtonElement = btnWrite;
 function closeConfirmation(): void {
   modalBackdrop.hidden = true;
   confirmationReturnFocus.focus();
+  scheduleStatePoll();
 }
 
 // Gravação (Atualização e Recuperação): modal Europa (Gen 3) e depois GRAVAR.
@@ -1127,6 +1686,7 @@ function requestWriteConfirmation(opener: HTMLButtonElement): void {
   if (appUpdateState === "downloading") return;
   confirmationReturnFocus = opener;
   if (isEuropa() && !europaAcknowledged) {
+    stopStatePoll();
     europaModalBackdrop.hidden = false;
     btnEuropaCancel.focus();
     return;
@@ -1247,6 +1807,9 @@ async function checkAppUpdate(silent: boolean): Promise<void> {
 async function installAppUpdate(): Promise<void> {
   if (writing || !appUpdateInfo || appUpdateState === "downloading") return;
   appUpdateState = "downloading";
+  stopStatePoll();
+  // Leitura em andamento termina antes do download/instalação.
+  if (stateReadInFlight) await stateReadInFlight;
   setAppUpdateProgress(null, "Preparando o download…");
   renderAppUpdate();
   renderWriteSummary();
@@ -1266,6 +1829,7 @@ async function installAppUpdate(): Promise<void> {
   renderAppUpdate();
   renderWriteSummary();
   renderRecovery();
+  scheduleStatePoll();
 }
 
 function setAppUpdateProgress(percent: number | null, message: string): void {
@@ -1324,6 +1888,16 @@ async function openRepository(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 btnRead.addEventListener("click", () => void readState(true));
+// Janela oculta/minimizada pausa o polling; ao voltar, lê na hora.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    if (!writing && !previewMode && deviceState !== null) {
+      void refreshState("live", false).then(() => scheduleStatePoll());
+    }
+  } else {
+    stopStatePoll();
+  }
+});
 btnCheckAppUpdate.addEventListener("click", () => void checkAppUpdate(false));
 btnInstallAppUpdate.addEventListener("click", () => void installAppUpdate());
 btnRepo.addEventListener("click", () => void openRepository());
@@ -1352,6 +1926,7 @@ btnWrite.addEventListener("click", () => requestWriteConfirmation(btnWrite));
 btnEuropaCancel.addEventListener("click", () => {
   europaModalBackdrop.hidden = true;
   confirmationReturnFocus.focus();
+  scheduleStatePoll();
 });
 btnEuropaContinue.addEventListener("click", () => {
   europaAcknowledged = true;
@@ -1362,6 +1937,7 @@ europaModalBackdrop.addEventListener("click", (event) => {
   if (event.target === europaModalBackdrop) {
     europaModalBackdrop.hidden = true;
     confirmationReturnFocus.focus();
+    scheduleStatePoll();
   }
 });
 btnCancel.addEventListener("click", closeConfirmation);
@@ -1369,10 +1945,41 @@ modalBackdrop.addEventListener("click", (event) => {
   if (event.target === modalBackdrop) closeConfirmation();
 });
 document.addEventListener("keydown", (event) => {
+  // Foco preso no modal aberto: Tab circula entre os controles dele.
+  if (event.key === "Tab") {
+    const backdrop = !europaModalBackdrop.hidden
+      ? europaModalBackdrop
+      : !modalBackdrop.hidden
+        ? modalBackdrop
+        : null;
+    if (backdrop) {
+      const focusables = Array.from(
+        backdrop.querySelectorAll<HTMLElement>(
+          "button:not(:disabled), input:not(:disabled)",
+        ),
+      );
+      if (focusables.length > 0) {
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        } else if (!backdrop.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    }
+    return;
+  }
   if (event.key !== "Escape") return;
   if (!europaModalBackdrop.hidden) {
     europaModalBackdrop.hidden = true;
     confirmationReturnFocus.focus();
+    scheduleStatePoll();
   } else if (!modalBackdrop.hidden) {
     closeConfirmation();
   }

@@ -1,7 +1,8 @@
 //! Backend Tauri 2 do Astro A50 Updater.
 //!
 //! Contrato IPC (serde camelCase): `read_state`, `list_packages`,
-//! `parse_afw` (guarda os bins p/ escrita), `start_write` (thread; emite
+//! `read_live_state` (polling leve de 1 s), `parse_afw`
+//! (guarda os bins p/ escrita), `start_write` (thread; emite
 //! `write-progress`/`write-log`/`write-finished`), `fetch_latest_firmware`
 //! (feed oficial do modelo, id "online"), `request_stop` (parada segura),
 //! `check_app_update`/`install_app_update` (atualização do próprio app;
@@ -19,8 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use a50_protocol::{
-    read_versions, session::read_allowlist, session::write_allowlist, write_components, Component,
-    FirmwarePackage as ProtocolPackage, Model, Session, Targets, WriteConfig, WriteEvent,
+    read_live, read_versions, session::read_allowlist, session::write_allowlist,
+    validate_write_selection, write_components, Component, FirmwarePackage as ProtocolPackage,
+    Model, Session, Targets, WriteConfig, WriteEvent,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -43,7 +45,16 @@ pub struct DeviceState {
     pub base_radio: Option<u32>,
     pub headset_main: Option<u32>,
     pub headset_radio: Option<u32>,
+    /// Percentual da bateria, sempre em 0–100.
     pub battery: Option<u32>,
+    /// `true` quando o headset está carregando na base.
+    pub battery_charging: Option<bool>,
+    /// Headset presente (encaixado ou ligado no sem fio), segundo o
+    /// status da base — bateria/rádio cacheados não contam.
+    pub headset_responding: bool,
+    /// Encaixado na base / ligado, quando o modelo informa (Gen 4).
+    pub headset_docked: Option<bool>,
+    pub headset_on: Option<bool>,
     pub interface_info: Option<String>,
     pub error: Option<String>,
 }
@@ -60,7 +71,71 @@ impl DeviceState {
             headset_main: None,
             headset_radio: None,
             battery: None,
+            battery_charging: None,
+            headset_responding: false,
+            headset_docked: None,
+            headset_on: None,
             interface_info: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Polling leve: só o que muda com o aparelho parado.
+/// Versões principais ficam da última leitura completa.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveState {
+    pub connected: bool,
+    /// Gravando firmware ou instalando atualização do app: a UI ignora
+    /// (não é falha de leitura nem desconexão).
+    pub busy: bool,
+    pub model: Option<String>,
+    pub model_label: Option<String>,
+    pub write_allowed: bool,
+    pub headset_radio: Option<u32>,
+    pub battery: Option<u32>,
+    pub battery_charging: Option<bool>,
+    pub headset_responding: bool,
+    pub headset_docked: Option<bool>,
+    pub headset_on: Option<bool>,
+    pub interface_info: Option<String>,
+    pub error: Option<String>,
+}
+
+impl LiveState {
+    fn busy() -> Self {
+        LiveState {
+            connected: false,
+            busy: true,
+            model: None,
+            model_label: None,
+            write_allowed: false,
+            headset_radio: None,
+            battery: None,
+            battery_charging: None,
+            headset_responding: false,
+            headset_docked: None,
+            headset_on: None,
+            interface_info: None,
+            error: None,
+        }
+    }
+
+    fn disconnected(error: String, interface_info: Option<String>) -> Self {
+        LiveState {
+            connected: false,
+            busy: false,
+            model: None,
+            model_label: None,
+            write_allowed: false,
+            headset_radio: None,
+            battery: None,
+            battery_charging: None,
+            headset_responding: false,
+            headset_docked: None,
+            headset_on: None,
+            interface_info,
             error: Some(error),
         }
     }
@@ -138,12 +213,35 @@ pub struct AppState {
     online_package: Mutex<Option<(String, ProtocolPackage)>>,
     writing: AtomicBool,
     stop: Arc<AtomicBool>,
+    /// Um acesso HID por vez: leitura (completa ou polling) e gravação
+    /// nunca abrem o aparelho ao mesmo tempo.
+    device_access: Arc<Mutex<()>>,
+    /// Última assinatura logada do polling (sem spam a cada segundo).
+    poll_log: Arc<Mutex<Option<String>>>,
     pub(crate) logger: Arc<FileLogger>,
 }
 
 // ------------------------------------------------------------- comandos ---
 
-fn read_state_blocking(logger: &FileLogger) -> DeviceState {
+/// Presença do headset: no Gen 4 o status da base (0x54) manda —
+/// bateria/rádio respondem com valor cacheado com ele desligado.
+/// No Gen 3 a semântica do byte não foi validada, então vale o
+/// comportamento anterior (respondeu bateria/rádio/versão).
+fn headset_presence(
+    model: Model,
+    status: Option<a50_protocol::HeadsetStatus>,
+    fallback_responding: bool,
+) -> (bool, Option<bool>, Option<bool>) {
+    match (model, status) {
+        (Model::Mimas, Some(status)) => (status.present(), Some(status.docked), Some(status.on)),
+        _ => (fallback_responding, None, None),
+    }
+}
+
+fn read_state_blocking(logger: &FileLogger, device_access: &Mutex<()>) -> DeviceState {
+    let _guard = device_access
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let transport = match HidTransport::open() {
         Ok(t) => t,
         Err(e) => {
@@ -160,6 +258,19 @@ fn read_state_blocking(logger: &FileLogger) -> DeviceState {
     });
     logger.log(&format!("read_state: {}", versions.summary()));
     if versions.any_ok {
+        let (headset_responding, headset_docked, headset_on) = headset_presence(
+            model,
+            versions.headset_status,
+            versions.headset_main.is_some()
+                || versions.headset_radio.is_some()
+                || versions.battery.is_some(),
+        );
+        // Desligado fora da base: bateria cacheada não é exibida.
+        let battery = if headset_responding {
+            versions.battery
+        } else {
+            None
+        };
         DeviceState {
             connected: true,
             model: Some(model.id().to_string()),
@@ -169,7 +280,11 @@ fn read_state_blocking(logger: &FileLogger) -> DeviceState {
             base_radio: versions.base_radio,
             headset_main: versions.headset_main,
             headset_radio: versions.headset_radio,
-            battery: versions.battery,
+            battery: battery.map(|b| b.percent),
+            battery_charging: battery.map(|b| b.charging),
+            headset_responding,
+            headset_docked,
+            headset_on,
             interface_info,
             error: None,
         }
@@ -184,6 +299,10 @@ fn read_state_blocking(logger: &FileLogger) -> DeviceState {
             headset_main: None,
             headset_radio: None,
             battery: None,
+            battery_charging: None,
+            headset_responding: false,
+            headset_docked: None,
+            headset_on: None,
             interface_info,
             error: Some(
                 "interface HID aberta, mas o aparelho não respondeu às leituras \
@@ -196,10 +315,117 @@ fn read_state_blocking(logger: &FileLogger) -> DeviceState {
 
 #[tauri::command]
 async fn read_state(app: AppHandle) -> DeviceState {
-    let logger = app.state::<AppState>().logger.clone();
-    tauri::async_runtime::spawn_blocking(move || read_state_blocking(&logger))
+    let state = app.state::<AppState>();
+    let logger = state.logger.clone();
+    let device_access = state.device_access.clone();
+    tauri::async_runtime::spawn_blocking(move || read_state_blocking(&logger, &device_access))
         .await
         .unwrap_or_else(|e| DeviceState::disconnected(format!("read_state falhou: {e}")))
+}
+
+// ------------------------------------------------------- polling leve ---
+
+/// Timeout por comando do polling: curto para a cadência de 1 s não
+/// virar fila quando o headset está desligado (a leitura completa usa
+/// 3 s). Sem resposta nesse prazo conta como não respondendo; a UI
+/// tolera falhas seguidas antes de marcar desconectado.
+const POLL_TIMEOUT: Duration = Duration::from_millis(1200);
+
+fn read_live_blocking(
+    logger: &FileLogger,
+    device_access: &Mutex<()>,
+    poll_log: &Mutex<Option<String>>,
+) -> LiveState {
+    let _guard = device_access
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let live = match HidTransport::open() {
+        Ok(transport) => {
+            let model = transport.model();
+            let interface_info = a50_protocol::Transport::interface_info(&transport);
+            let mut session = Session::new(transport, read_allowlist());
+            // Log detalhado só na transição (ver assinatura abaixo):
+            // erro de comando a cada segundo encheria o arquivo.
+            let mut lines: Vec<String> = Vec::new();
+            let versions = read_live(&mut session, POLL_TIMEOUT, &mut |line| lines.push(line));
+            if versions.any_ok {
+                let (headset_responding, headset_docked, headset_on) = headset_presence(
+                    model,
+                    versions.headset_status,
+                    versions.battery.is_some() || versions.headset_radio.is_some(),
+                );
+                let battery = if headset_responding {
+                    versions.battery
+                } else {
+                    None
+                };
+                LiveState {
+                    connected: true,
+                    busy: false,
+                    model: Some(model.id().to_string()),
+                    model_label: Some(model.label().to_string()),
+                    write_allowed: model.write_allowed(),
+                    headset_radio: versions.headset_radio,
+                    battery: battery.map(|b| b.percent),
+                    battery_charging: battery.map(|b| b.charging),
+                    headset_responding,
+                    headset_docked,
+                    headset_on,
+                    interface_info,
+                    error: None,
+                }
+            } else {
+                for line in lines {
+                    logger.log(&line);
+                }
+                LiveState::disconnected(
+                    "interface HID aberta, mas o aparelho não respondeu às leituras \
+                     (base ligada? headset encaixado?)"
+                        .into(),
+                    interface_info,
+                )
+            }
+        }
+        Err(e) => LiveState::disconnected(format!("{e}"), None),
+    };
+    // Uma linha por transição de estado, não uma por segundo.
+    let signature = format!(
+        "conectado={} modelo={} headset={} erro={}",
+        live.connected,
+        live.model.as_deref().unwrap_or("-"),
+        live.headset_responding,
+        live.error.as_deref().unwrap_or("-")
+    );
+    let mut last = poll_log
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if last.as_deref() != Some(signature.as_str()) {
+        logger.log(&format!("polling: {signature}"));
+        *last = Some(signature);
+    }
+    live
+}
+
+#[tauri::command]
+async fn read_live_state(app: AppHandle) -> LiveState {
+    // Nunca durante gravação de firmware nem download/instalação do
+    // app: a mesma trava que separa os dois vale para o polling.
+    let state = app.state::<AppState>();
+    let installing = app
+        .try_state::<updater::PendingUpdate>()
+        .map(|pending| pending.is_installing())
+        .unwrap_or(false);
+    if state.writing.load(Ordering::SeqCst) || installing {
+        return LiveState::busy();
+    }
+    let logger = state.logger.clone();
+    let device_access = state.device_access.clone();
+    let poll_log = state.poll_log.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        read_live_blocking(&logger, &device_access, &poll_log)
+    })
+    .await
+    .unwrap_or_else(|e| LiveState::disconnected(format!("read_live_state falhou: {e}"), None))
 }
 
 #[tauri::command]
@@ -473,6 +699,12 @@ fn run_write(
     components: Vec<Component>,
     bins: a50_protocol::Bins,
 ) {
+    // Espera uma leitura/polling em andamento terminar (no máximo o
+    // timeout dela) e segura o aparelho até o fim da gravação.
+    let device_access = app.state::<AppState>().device_access.clone();
+    let _device_guard = device_access
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let emit_log = |app: &AppHandle, logger: &FileLogger, line: String| {
         logger.log(&line);
         let _ = app.emit("write-log", WriteLog { line });
@@ -532,6 +764,23 @@ fn run_write(
     }
 
     let mut session = Session::new(transport, write_allowlist(&components));
+
+    // Presença revalidada no início da gravação (não só na seleção):
+    // sem headset, só a base grava. A UI já esconde os componentes do
+    // headset; isto é a defesa no backend. Europa não bloqueia (sinal
+    // de presença não validado em hardware Gen 3).
+    if model == Model::Mimas && components.iter().any(|c| c.is_headset()) {
+        let live = read_live(&mut session, Duration::from_secs(2), &mut |line| {
+            logger.log(&line);
+        });
+        let present = live.headset_status.map(|status| status.present());
+        if let Err(message) = validate_write_selection(model, present, &components) {
+            emit_log(&app, &logger, message.clone());
+            finish(&app, false, message, None);
+            return;
+        }
+    }
+
     let app_events = app.clone();
     let logger_events = logger.clone();
     let outcome = write_components(
@@ -590,6 +839,18 @@ fn run_write(
             ),
         );
         if versions.any_ok {
+            let (headset_responding, headset_docked, headset_on) = headset_presence(
+                model,
+                versions.headset_status,
+                versions.headset_main.is_some()
+                    || versions.headset_radio.is_some()
+                    || versions.battery.is_some(),
+            );
+            let battery = if headset_responding {
+                versions.battery
+            } else {
+                None
+            };
             final_state = Some(DeviceState {
                 connected: true,
                 model: Some(model.id().to_string()),
@@ -599,7 +860,11 @@ fn run_write(
                 base_radio: versions.base_radio,
                 headset_main: versions.headset_main,
                 headset_radio: versions.headset_radio,
-                battery: versions.battery,
+                battery: battery.map(|b| b.percent),
+                battery_charging: battery.map(|b| b.charging),
+                headset_responding,
+                headset_docked,
+                headset_on,
                 interface_info: a50_protocol::Transport::interface_info(&session.transport),
                 error: None,
             });
@@ -655,12 +920,15 @@ pub fn run() {
                 online_package: Mutex::new(None),
                 writing: AtomicBool::new(false),
                 stop: Arc::new(AtomicBool::new(false)),
+                device_access: Arc::new(Mutex::new(())),
+                poll_log: Arc::new(Mutex::new(None)),
                 logger,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             read_state,
+            read_live_state,
             list_packages,
             parse_afw,
             fetch_latest_firmware,
